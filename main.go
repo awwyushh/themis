@@ -1,28 +1,188 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/help"
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/textarea"
+	"github.com/charmbracelet/bubbles/textinput"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/glamour"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	openai "github.com/sashabaranov/go-openai"
 
+	"github.com/NimbleMarkets/ntcharts/barchart"
+	"github.com/NimbleMarkets/ntcharts/sparkline"
+	"github.com/syn3rgy2026/UntrainedModels_Syn3rgy_SatyamUttamPandey/internal/appdir"
+	"github.com/syn3rgy2026/UntrainedModels_Syn3rgy_SatyamUttamPandey/internal/dbx"
 	"github.com/syn3rgy2026/UntrainedModels_Syn3rgy_SatyamUttamPandey/internal/llm"
+	"github.com/syn3rgy2026/UntrainedModels_Syn3rgy_SatyamUttamPandey/internal/mcp"
+	"github.com/syn3rgy2026/UntrainedModels_Syn3rgy_SatyamUttamPandey/internal/qdrant"
+	"github.com/syn3rgy2026/UntrainedModels_Syn3rgy_SatyamUttamPandey/internal/syntax"
 	"github.com/syn3rgy2026/UntrainedModels_Syn3rgy_SatyamUttamPandey/internal/tools"
 	apptty "github.com/syn3rgy2026/UntrainedModels_Syn3rgy_SatyamUttamPandey/internal/tty"
+	"github.com/syn3rgy2026/UntrainedModels_Syn3rgy_SatyamUttamPandey/internal/audio"
 	"github.com/syn3rgy2026/UntrainedModels_Syn3rgy_SatyamUttamPandey/internal/ui"
+	"github.com/syn3rgy2026/UntrainedModels_Syn3rgy_SatyamUttamPandey/internal/worker"
 )
 
-// ── review types ─────────────────────────────────────────────────────────────
+// ── Styles for dashboard ────────────────────────────────────────────────
+
+var (
+	mouseEscapePattern = regexp.MustCompile(`\x1b?\[<\d+;\d+;\d+[Mm]`)
+
+	// Gradient-esque brand colours
+	brandPrimary   = lipgloss.Color("205") // hot pink
+	brandSecondary = lipgloss.Color("141") // lavender
+	brandAccent    = lipgloss.Color("214") // amber
+	brandDim       = lipgloss.Color("241")
+	brandSuccess   = lipgloss.Color("40")
+	brandDanger    = lipgloss.Color("196")
+
+	dashBorder = lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(brandSecondary).
+			Padding(1, 2)
+
+	dashTitle = lipgloss.NewStyle().
+			Bold(true).
+			Foreground(brandPrimary).
+			MarginBottom(1)
+
+	dashSubtitle = lipgloss.NewStyle().
+			Foreground(brandSecondary).
+			Italic(true)
+
+	dashItemNormal = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("252")).
+			PaddingLeft(2)
+
+	dashItemSelected = lipgloss.NewStyle().
+				Foreground(brandPrimary).
+				Bold(true).
+				PaddingLeft(1)
+
+	dashSectionTitle = lipgloss.NewStyle().
+				Foreground(brandAccent).
+				Bold(true).
+				MarginTop(1)
+
+	dashHint = lipgloss.NewStyle().
+			Foreground(brandDim).
+			Italic(true).
+			MarginTop(1)
+
+	taskTitleStyle = lipgloss.NewStyle().
+			Bold(true).
+			Foreground(lipgloss.Color("220"))
+
+	taskBarDone = lipgloss.NewStyle().
+			Foreground(brandSuccess)
+
+	taskBarPending = lipgloss.NewStyle().
+			Foreground(brandDim)
+
+	taskBarFailed = lipgloss.NewStyle().
+			Foreground(brandDanger).
+			Bold(true)
+
+	logoArt = `
+  ████████╗██╗  ██╗███████╗███╗   ███╗██╗███████╗
+  ╚══██╔══╝██║  ██║██╔════╝████╗ ████║██║██╔════╝
+     ██║   ███████║█████╗  ██╔████╔██║██║███████╗
+     ██║   ██╔══██║██╔══╝  ██║╚██╔╝██║██║╚════██║
+     ██║   ██║  ██║███████╗██║ ╚═╝ ██║██║███████║
+     ╚═╝   ╚═╝  ╚═╝╚══════╝╚═╝     ╚═╝╚═╝╚══════╝`
+)
+
+const (
+	viewportSyncInterval = 90 * time.Millisecond
+	maxThinkDisplayBytes = 12000
+)
+
+func screenSize(w, h int) (int, int) {
+	if w <= 0 {
+		w = 80
+	}
+	if h <= 0 {
+		h = 24
+	}
+	return w, h
+}
+
+func contentWidth(totalWidth int, style lipgloss.Style) int {
+	return max(1, totalWidth-style.GetHorizontalFrameSize())
+}
+
+func chatColumns(width int) (mainW, graphW int) {
+	width, _ = screenSize(width, 0)
+	mainW = width * 80 / 100
+	graphW = width - mainW
+	if mainW < 60 || graphW < 24 {
+		return width, 0
+	}
+	return mainW, graphW
+}
+
+func clipLine(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	return ansi.Truncate(s, width, "")
+}
+
+func fitBlock(s string, width, height int) string {
+	width, height = screenSize(width, height)
+	lines := strings.Split(s, "\n")
+	if len(lines) > height {
+		lines = lines[:height]
+	}
+	for len(lines) < height {
+		lines = append(lines, "")
+	}
+	for i := range lines {
+		lines[i] = clipLine(lines[i], width)
+	}
+	return strings.Join(lines, "\n")
+}
+
+// ── Dashboard list items ────────────────────────────────────────────────
+
+type dashItem struct {
+	kind      string // "project" or "chat" or "action"
+	label     string
+	desc      string
+	id        int
+	projectID int
+	path      string // filesystem path for projects
+}
+
+// ── View modes ──────────────────────────────────────────────────────────
+
+type ViewMode int
+
+const (
+	ViewDashboard ViewMode = iota
+	ViewChat
+	ViewTasks
+	ViewMCP
+	ViewSettings
+)
+
+// ── Review types (existing) ─────────────────────────────────────────────
 
 type reviewOpt int
 
@@ -42,9 +202,60 @@ var reviewStyles = []lipgloss.Style{
 	ui.ReviewAcceptStyle, ui.ReviewRejectStyle, ui.ReviewNeutralStyle,
 }
 
-// ── model ────────────────────────────────────────────────────────────────────
+// ── Model ───────────────────────────────────────────────────────────────
 
 type model struct {
+	// ── View routing ──
+	viewMode ViewMode
+
+	// ── Persistence ──
+	db      *dbx.DB
+	qdrant  *qdrant.Manager
+	workers *worker.Pool
+
+	// ── Dashboard state ──
+	dashItems    []dashItem
+	dashCursor   int
+	dashInput    textarea.Model // for "new project" name entry
+	dashCreating bool           // true when typing a new project name
+
+	activeProjectID   int
+	activeProjectPath string
+	activeChatID      int // current chat being persisted; 0 = none
+	qClient           *qdrant.Client
+
+	// ── MCP ──
+	mcpManager *mcp.Manager
+	mcpCursor  int // cursor in ViewMCP server list
+
+	// ── Settings ──
+	settingsCursor int    // cursor in settings view (theme row index)
+	themeName      string // name of current theme key (saved to DB)
+	apiInput       textinput.Model
+	modelInput     textinput.Model
+	grokInput      textinput.Model
+	isRecording    bool
+
+	// ── Usage stats (loaded when settings opens) ──
+	usageLogs     []dbx.UsageEntry
+	usageTotalIn  int
+	usageTotalOut int
+
+	// ── Multimodal ──
+	pendingImages []string // image paths to attach to next prompt
+
+	// ── Token tracking ──
+	curInputTokens  int  // input tokens for the current/last request
+	curOutputTokens int  // output tokens for current response (live)
+	tokenStreaming  bool // true while a response is being streamed
+	sessionIn       int  // cumulative session input tokens
+	sessionOut      int  // cumulative session output tokens
+
+	// ── Conversation memory ──
+	chatLog        []string // plain-text rolling log for cross-prompt context
+	lastUserPrompt string   // most recent user prompt
+
+	// ── Agent / Chat state (existing Themis logic) ──
 	client   *openai.Client
 	registry *tools.Registry
 	perms    *tools.PermissionManager
@@ -62,12 +273,32 @@ type model struct {
 	pendingQueue []tools.ToolRequest
 	review       *toolReview
 
-	// ReAct state
 	reactCh     <-chan tea.Msg
 	activeAgent llm.AgentID
-	thinkIdx    int // index in history for live thinking block (-1 = none)
+	thinkAgent  llm.AgentID
+	thinkIdx    int
+	thinkStr    string
+	thinkDirty  bool
 
-	// PTY state
+	// ── Verbose / quiet mode ──
+	verboseMode       bool          // true = show all THOUGHT streaming; false = compact loading
+	nonVerboseSpinner spinner.Model // a different spinner shown in quiet mode
+	thinkLineCount    int           // how many think lines suppressed (shown in quiet status)
+	viewportNeedsSync bool          // debounce flag for viewport string re-renders
+	viewportLastSync  time.Time     // limits full viewport reflow while agents stream tokens
+
+	// ── Render cache ──
+	renderedCache []string
+	renderedRaw   []string
+	renderedW     int
+
+	// ── Full view cache ──
+	viewDirty bool   // set to true when anything visible changed
+	viewCache string // cached output of renderChat()
+
+	taskGraph    *ui.TaskGraph
+	activeTaskID string
+
 	ptyMaster    *os.File
 	ptyCmd       *exec.Cmd
 	ptyCleanup   func()
@@ -79,27 +310,330 @@ type model struct {
 	quit          bool
 }
 
+// ── DB init message ─────────────────────────────────────────────────────
+
+type dbReadyMsg struct {
+	db    *dbx.DB
+	err   error
+	items []dashItem
+	apiKey string
+	modelName string
+	grokKey string
+}
+
+func initDB() tea.Msg {
+	dataDir := appdir.Data()
+	_ = os.MkdirAll(dataDir, 0755)
+	dbPath := filepath.Join(dataDir, "data.db")
+
+	db, err := dbx.Open(dbPath)
+	if err != nil {
+		return dbReadyMsg{err: err}
+	}
+
+	ctx := context.Background()
+	if e := db.InitSettings(ctx); e != nil {
+		return dbReadyMsg{err: e}
+	}
+	if e := db.InitProjects(ctx); e != nil {
+		return dbReadyMsg{err: e}
+	}
+	if e := db.InitUsage(ctx); e != nil {
+		return dbReadyMsg{err: e}
+	}
+
+	// Apply saved theme before first render.
+	if themeName, ok, _ := db.GetSetting(ctx, "theme"); ok && themeName != "" {
+		applyTheme(ui.GetTheme(themeName))
+	}
+	
+	apiKey := os.Getenv("INFERX_API_KEY")
+	if apiKey == "" {
+		apiKey = "sk-FQO1aH7bCuogvr8cTeeVEA"
+	}
+	if dbAPI, ok, _ := db.GetSetting(ctx, "api_key"); ok && dbAPI != "" {
+		apiKey = dbAPI
+	}
+
+	modelName := "google/gemma-4-31B-it"
+	if dbModel, ok, _ := db.GetSetting(ctx, "llm_model"); ok && dbModel != "" {
+		modelName = dbModel
+	}
+
+	grokKey := ""
+	if dbGrok, ok, _ := db.GetSetting(ctx, "grok_key"); ok && dbGrok != "" {
+		grokKey = dbGrok
+	}
+
+	items := buildDashItems(db)
+	return dbReadyMsg{db: db, items: items, apiKey: apiKey, modelName: modelName, grokKey: grokKey}
+}
+
+// ── Qdrant init message ─────────────────────────────────────────────────
+
+type qdrantReadyMsg struct {
+	err error
+}
+
+type indexMsg struct {
+	err error
+}
+
+type mcpReadyMsg struct{}
+
+type transcriptionMsg struct {
+	text string
+	err  error
+}
+
+type imagePickedMsg struct {
+	path string
+}
+
+type chatHistoryMsg struct {
+	chatID   int
+	messages []dbx.Message
+}
+
+type usageLoadedMsg struct {
+	logs     []dbx.UsageEntry
+	totalIn  int
+	totalOut int
+}
+
+// loadChatHistory fetches persisted messages for a chat from the DB.
+func (m model) loadChatHistory(chatID int) tea.Cmd {
+	if m.db == nil || chatID == 0 {
+		return nil
+	}
+	db := m.db
+	return func() tea.Msg {
+		msgs, err := db.GetMessages(context.Background(), chatID)
+		if err != nil || len(msgs) == 0 {
+			return nil
+		}
+		return chatHistoryMsg{chatID: chatID, messages: msgs}
+	}
+}
+
+// loadUsageData fetches token usage history from the DB for the settings view.
+func (m model) loadUsageData() tea.Cmd {
+	if m.db == nil {
+		return nil
+	}
+	db := m.db
+	return func() tea.Msg {
+		logs, _ := db.GetRecentUsage(context.Background(), 20)
+		// Reverse so oldest is first (for chart left→right).
+		for i, j := 0, len(logs)-1; i < j; i, j = i+1, j-1 {
+			logs[i], logs[j] = logs[j], logs[i]
+		}
+		totalIn, totalOut, _ := db.TotalUsage(context.Background())
+		return usageLoadedMsg{logs: logs, totalIn: totalIn, totalOut: totalOut}
+	}
+}
+
+// applyTheme updates the mutable brand-color vars and rebuilds derived styles.
+func applyTheme(t ui.Theme) {
+	brandPrimary = t.Primary
+	brandSecondary = t.Secondary
+	brandAccent = t.Accent
+	brandSuccess = t.Success
+	brandDanger = t.Danger
+	brandDim = t.Dim
+
+	dashBorder = lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(brandSecondary).
+		Padding(1, 2)
+	dashTitle = lipgloss.NewStyle().
+		Bold(true).
+		Foreground(brandPrimary).
+		MarginBottom(1)
+	dashSubtitle = lipgloss.NewStyle().
+		Foreground(brandSecondary).
+		Italic(true)
+	dashItemSelected = lipgloss.NewStyle().
+		Foreground(brandPrimary).
+		Bold(true).
+		PaddingLeft(1)
+	dashSectionTitle = lipgloss.NewStyle().
+		Foreground(brandAccent).
+		Bold(true).
+		MarginTop(1)
+	dashHint = lipgloss.NewStyle().
+		Foreground(brandDim).
+		Italic(true).
+		MarginTop(1)
+	taskBarDone = lipgloss.NewStyle().Foreground(brandSuccess)
+	taskBarPending = lipgloss.NewStyle().Foreground(brandDim)
+	taskBarFailed = lipgloss.NewStyle().Foreground(brandDanger).Bold(true)
+}
+
+// indexProject triggers background file indexing for the active project.
+func (m model) indexProject() tea.Cmd {
+	if m.qClient == nil || m.activeProjectID == 0 || m.activeProjectPath == "" {
+		return nil
+	}
+	projectID := m.activeProjectID
+	dirPath := m.activeProjectPath
+	qc := m.qClient
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+		err := qc.IndexDirectory(ctx, projectID, dirPath)
+		return indexMsg{err: err}
+	}
+}
+
+// buildChatContext returns the last N log entries as a context string for the LLM.
+func (m model) buildChatContext() string {
+	if len(m.chatLog) == 0 {
+		return ""
+	}
+	start := 0
+	if len(m.chatLog) > 20 {
+		start = len(m.chatLog) - 20
+	}
+	return "Recent conversation:\n" + strings.Join(m.chatLog[start:], "\n")
+}
+
+// appendChatLog adds an entry to the rolling conversation log (capped at 60 entries).
+func (m *model) appendChatLog(entry string) {
+	m.chatLog = append(m.chatLog, entry)
+	if len(m.chatLog) > 60 {
+		m.chatLog = m.chatLog[len(m.chatLog)-60:]
+	}
+}
+
+var continuationPhrases = []string{
+	"continue", "keep going", "go on", "proceed", "next step", "go ahead",
+	"more", "keep building", "carry on", "finish it", "finish up", "complete it",
+	"next", "keep working", "resume", "what's next", "whats next",
+}
+
+// isContinuation reports whether the prompt is asking to continue previous work.
+func isContinuation(s string) bool {
+	lower := strings.TrimRight(strings.ToLower(strings.TrimSpace(s)), ".!")
+	for _, phrase := range continuationPhrases {
+		if lower == phrase || strings.HasPrefix(lower, phrase+" ") {
+			return true
+		}
+	}
+	return false
+}
+
+func startQdrant(mgr *qdrant.Manager) tea.Cmd {
+	return func() tea.Msg {
+		err := mgr.EnsureRunning()
+		return qdrantReadyMsg{err: err}
+	}
+}
+
+func buildDashItems(db *dbx.DB) []dashItem {
+	var items []dashItem
+
+	// existing projects
+	projects, _ := db.ListProjects(context.Background())
+	for _, p := range projects {
+		items = append(items, dashItem{
+			kind:      "project",
+			label:     p.Name,
+			desc:      p.Path + "  (" + p.UpdatedAt + ")",
+			id:        p.ID,
+			projectID: p.ID,
+			path:      p.Path,
+		})
+	}
+
+	// recent chats (without a project scope)
+	chats, _ := db.RecentChats(context.Background())
+	for _, c := range chats {
+		items = append(items, dashItem{
+			kind:      "chat",
+			label:     c.Title,
+			desc:      c.UpdatedAt,
+			id:        c.ID,
+			projectID: c.ProjectID,
+		})
+	}
+
+	// permanent actions at the bottom
+	items = append(items,
+		dashItem{kind: "action", label: "＋  New Project", desc: "Create a new project workspace"},
+		dashItem{kind: "action", label: "＋  New Chat", desc: "Start a standalone chat session"},
+	)
+
+	return items
+}
+
+// ── initialModel ────────────────────────────────────────────────────────
+
 func initialModel() model {
 	wd, _ := os.Getwd()
 	fs := tools.NewFS(wd)
 
 	sp := spinner.New()
-	sp.Spinner = spinner.Dot
+	sp.Spinner = spinner.MiniDot
 	sp.Style = ui.SpinnerStyle
 
 	vp := viewport.New(80, 20)
 	ta := textarea.New()
-	ta.Placeholder = "Ask something..."
+	ta.Placeholder = "Ask Themis anything..."
 	ta.Focus()
 	ta.CharLimit = 0
 	ta.SetHeight(3)
 	ta.ShowLineNumbers = false
 
+	dashTA := textarea.New()
+	dashTA.Placeholder = "Project name..."
+	dashTA.CharLimit = 100
+	dashTA.SetHeight(1)
+	dashTA.ShowLineNumbers = false
+
+	apiIn := textinput.New()
+	apiIn.Placeholder = "sk-..."
+	apiIn.CharLimit = 200
+	apiIn.Width = 40
+
+	modIn := textinput.New()
+	modIn.Placeholder = "google/gemma-4-31B-it"
+	modIn.CharLimit = 100
+	modIn.Width = 40
+
+	grokIn := textinput.New()
+	grokIn.Placeholder = "grok api key for whisper"
+	grokIn.CharLimit = 200
+	grokIn.Width = 40
+
+	apiKey := os.Getenv("INFERX_API_KEY")
+	if apiKey == "" {
+		apiKey = "sk-FQO1aH7bCuogvr8cTeeVEA"
+	}
+	llmClient := llm.NewClient(apiKey)
+	mcpMgr := mcp.NewManager()
+
 	return model{
-		client:      llm.NewClient(os.Getenv("INFERX_API_KEY")),
+		viewMode:   ViewDashboard,
+		workers:    worker.NewPool(),
+		qdrant:     qdrant.New(),
+		qClient:    qdrant.NewClient("http://127.0.0.1:6333", llmClient),
+		mcpManager: mcpMgr,
+
+		dashItems: []dashItem{
+			{kind: "action", label: "＋  New Project", desc: "Create a new project workspace"},
+			{kind: "action", label: "＋  New Chat", desc: "Start a standalone chat session"},
+			{kind: "action", label: "⚙  MCP Servers", desc: "Manage Model Context Protocol servers (ctrl+p)"},
+		},
+		dashCursor:  0,
+		dashInput:   dashTA,
+		apiInput:    apiIn,
+		modelInput:  modIn,
+		grokInput:   grokIn,
+		client:      llmClient,
 		registry:    tools.NewRegistry(fs),
 		perms:       tools.NewPermissionManager(),
-		executor:    tools.NewReactExecutor(wd),
+		executor:    tools.NewReactExecutor(wd, mcpMgr),
 		viewport:    vp,
 		input:       ta,
 		spinner:     sp,
@@ -107,14 +641,130 @@ func initialModel() model {
 		history:     []string{},
 		selectedSug: -1,
 		thinkIdx:    -1,
+		verboseMode: false, // quiet by default keeps scrolling responsive; ctrl+v shows full thinking
+		nonVerboseSpinner: func() spinner.Model {
+			s := spinner.New()
+			s.Spinner = spinner.Points
+			s.Style = lipgloss.NewStyle().Foreground(lipgloss.Color("99")).Bold(true)
+			return s
+		}(),
+		taskGraph: ui.NewTaskGraph(),
 	}
 }
 
 func (m model) Init() tea.Cmd {
-	return tea.Batch(textarea.Blink, m.spinner.Tick)
+	return tea.Batch(
+		textarea.Blink,
+		m.spinner.Tick,
+		m.nonVerboseSpinner.Tick,
+		initDB,
+		startQdrant(m.qdrant),
+		m.startMCP(),
+	)
 }
 
-// ── helpers ───────────────────────────────────────────────────────────────────
+func (m model) startMCP() tea.Cmd {
+	mgr := m.mcpManager
+	return func() tea.Msg {
+		if err := mgr.LoadConfig(); err != nil {
+			return mcpReadyMsg{} // non-fatal
+		}
+		mgr.StartEnabled(context.Background())
+		return mcpReadyMsg{}
+	}
+}
+
+// ── Helpers (existing) ──────────────────────────────────────────────────
+
+func humanizeToolJSON(text string) string {
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") && strings.Contains(trimmed, "\"tool\"") {
+			var req tools.ToolRequest
+			if err := json.Unmarshal([]byte(trimmed), &req); err == nil && req.Tool != "" {
+				lines[i] = humanizeReq(req)
+			}
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func humanizeAction(tool string, args map[string]interface{}) string {
+	if strings.HasPrefix(tool, "mcp__filesystem__") {
+		act := strings.TrimPrefix(tool, "mcp__filesystem__")
+		switch act {
+		case "write_file":
+			return fmt.Sprintf("📝 **MCP Writing file:** `%v`", args["path"])
+		case "read_file":
+			return fmt.Sprintf("📄 **MCP Reading file:** `%v`", args["path"])
+		case "list_directory":
+			return fmt.Sprintf("📂 **MCP Listing directory:** `%v`", args["path"])
+		case "search_files":
+			return fmt.Sprintf("🔍 **MCP Searching files:** `%v`", args["pattern"])
+		case "get_file_info":
+			return fmt.Sprintf("ℹ️ **MCP File info:** `%v`", args["path"])
+		}
+	}
+	switch tool {
+	case "run_file", "run_cmd":
+		var cmd string
+		if c, ok := args["command"].(string); ok {
+			cmd = c
+		} else if c, ok := args["content"].(string); ok {
+			cmd = c
+		} else {
+			cmd = fmt.Sprintf("%v", args)
+		}
+		return fmt.Sprintf("💻 **Executing terminal command:** \n```bash\n%s\n```", cmd)
+	case "read_file":
+		return fmt.Sprintf("📄 **Reading file:** `%v`", args["path"])
+	case "write_file", "create_file":
+		return fmt.Sprintf("📝 **Writing to file:** `%v`", args["path"])
+	case "edit_file":
+		return fmt.Sprintf("📝 **Editing file:** `%v`", args["path"])
+	case "git_commit":
+		return fmt.Sprintf("📦 **Git Commit:** `%v`", args["message"])
+	case "git_push":
+		return "☁️ **Git Push**"
+	case "git_status":
+		return "🔍 **Checking Git Status**"
+	case "git_diff":
+		return "🔍 **Checking Git Diff**"
+	case "task_plan":
+		return "📋 **Constructing Task Plan**"
+	case "complete_step":
+		return fmt.Sprintf("✅ **Completed step:** `%v`", args["step"])
+	case "web_search":
+		return fmt.Sprintf("🌐 **Searching Web:** `%v`", args["query"])
+	case "fetch_url":
+		return fmt.Sprintf("📥 **Fetching URL:** `%v`", args["url"])
+	}
+	return fmt.Sprintf("🔧 **Using Tool:** %s", tool)
+}
+
+func humanizeReq(req tools.ToolRequest) string {
+	switch req.Tool {
+	case "run_file", "run_cmd":
+		return fmt.Sprintf("💻 **Executing terminal command:** \n```bash\n%s\n```", req.Content)
+	case "read_file":
+		return fmt.Sprintf("📄 **Reading file:** `%s`", req.Path)
+	case "write_file", "create_file":
+		return fmt.Sprintf("📝 **Writing to file:** `%s`", req.Path)
+	case "edit_file":
+		return fmt.Sprintf("📝 **Editing file:** `%s`", req.Path)
+	case "git_commit":
+		return fmt.Sprintf("📦 **Git Commit:** `%s`", req.Message)
+	case "git_push":
+		return "☁️ **Git Push**"
+	case "git_status":
+		return "🔍 **Checking Git Status**"
+	case "git_diff":
+		return "🔍 **Checking Git Diff**"
+	default:
+		return fmt.Sprintf("🔧 **Using Tool:** %s", req.Tool)
+	}
+}
 
 func extractToolRequests(text string) []tools.ToolRequest {
 	var reqs []tools.ToolRequest
@@ -136,14 +786,84 @@ func (m *model) renderContent() string {
 	if w <= 0 {
 		w = 80
 	}
-	return ui.OutputStyle.Copy().Width(w).Render(
-		strings.Join(m.history, "\n\n"))
+
+	// Dynamic word-wrap cache mechanism
+	// Recalculating ANSI-wraps purely with lipgloss across 100kb+ of terminal history 10 times a second
+	// is the direct root cause of UI frame latency when agents spin up.
+	// By caching historical formatted blocks, we map the workload from O(N) to O(1) instantly.
+
+	if m.renderedW != w {
+		m.renderedCache = make([]string, 0, len(m.history))
+		m.renderedRaw = make([]string, 0, len(m.history))
+		m.renderedW = w
+	}
+
+	style := ui.OutputStyle.Copy().Width(w)
+	out := make([]string, len(m.history))
+
+	for i, raw := range m.history {
+		if i < len(m.renderedCache) && i < len(m.renderedRaw) && m.renderedRaw[i] == raw {
+			// Cache hit
+			out[i] = m.renderedCache[i]
+		} else {
+			// Cache miss (newly generated, updating terminal block, or resized bounds)
+			var formatted string
+			if strings.HasPrefix(raw, "[PTY_BLOCK]") {
+				content := raw[len("[PTY_BLOCK]"):]
+				boxWidth := w - 4
+				if boxWidth < 10 {
+					boxWidth = 10
+				}
+				box := lipgloss.NewStyle().
+					Border(lipgloss.RoundedBorder()).
+					BorderForeground(lipgloss.Color("63")). // Blue/purple border
+					Padding(0, 1).
+					Width(boxWidth).
+					Render(content)
+				formatted = box
+			} else {
+				formatted = style.Render(raw)
+			}
+
+			if i < len(m.renderedCache) {
+				m.renderedCache[i] = formatted
+				m.renderedRaw[i] = raw
+			} else {
+				m.renderedCache = append(m.renderedCache, formatted)
+				m.renderedRaw = append(m.renderedRaw, raw)
+			}
+			out[i] = formatted
+		}
+	}
+
+	return strings.Join(out, "\n\n")
+}
+
+func (m *model) syncViewportNow(followBottom bool) {
+	m.refreshThinkBlock()
+	m.viewport.SetContent(m.renderContent())
+	if followBottom {
+		m.viewport.GotoBottom()
+	}
+	m.viewportNeedsSync = false
+	m.viewportLastSync = time.Now()
+	m.viewDirty = true
+}
+
+func (m *model) syncViewportIfNeeded(force bool) {
+	if !m.viewportNeedsSync && !m.thinkDirty {
+		return
+	}
+	if !force && !m.viewportLastSync.IsZero() && time.Since(m.viewportLastSync) < viewportSyncInterval {
+		return
+	}
+	m.syncViewportNow(m.viewport.AtBottom())
 }
 
 func (m *model) pushOutput(text string) {
+	followBottom := len(m.history) == 0 || m.viewport.AtBottom()
 	m.history = append(m.history, text)
-	m.viewport.SetContent(m.renderContent())
-	m.viewport.GotoBottom()
+	m.syncViewportNow(followBottom)
 }
 
 func (m *model) pushAgentOutput(agent llm.AgentID, text string) {
@@ -153,51 +873,121 @@ func (m *model) pushAgentOutput(agent llm.AgentID, text string) {
 }
 
 func (m *model) updateViewport() {
-	m.viewport.SetContent(m.renderContent())
-	m.viewport.GotoBottom()
+	m.viewportNeedsSync = true
+}
+
+func (m *model) refreshThinkBlock() {
+	if !m.thinkDirty || m.thinkIdx < 0 || m.thinkIdx >= len(m.history) || !m.verboseMode {
+		return
+	}
+	m.history[m.thinkIdx] = m.renderLiveThinkBlock()
+	m.thinkDirty = false
+}
+
+func (m *model) renderLiveThinkBlock() string {
+	agent := m.thinkAgent
+	if agent == "" {
+		agent = m.activeAgent
+	}
+	badge := ui.AgentStyle(string(agent)).Render(llm.AgentEmoji(agent) + " " + string(agent))
+	header := badge + " " + ui.ThinkStyle.Render("thinking...")
+	body := m.thinkStr
+	if strings.TrimSpace(body) == "" {
+		return header
+	}
+	return header + "\n" + ui.ThinkStyle.Render(body)
 }
 
 func (m *model) resizeView() {
 	if m.width == 0 || m.height == 0 {
 		return
 	}
-	overhead := 11 + len(m.suggestions)
+	footerH := 5
+	if m.review != nil {
+		footerH = 4
+	} else if len(m.pendingImages) > 0 {
+		footerH++
+	}
+	overhead := 4 + footerH + 2 + len(m.suggestions)
 	h := m.height - overhead
 	if h < 1 {
 		h = 1
 	}
-	m.viewport.Width = m.width - 4
+	mainW, _ := chatColumns(m.width - 1)
+	m.viewport.Width = contentWidth(mainW, ui.BorderStyle)
 	m.viewport.Height = h
-	m.input.SetWidth(m.width - 6)
+	m.input.SetWidth(max(20, contentWidth(m.width-1, ui.BorderStyle)-2))
 	m.help.Width = m.width
 }
 
-// ── ReAct helpers ─────────────────────────────────────────────────────────────
-
 func (m *model) startThinkBlock(agent llm.AgentID) {
-	badge := ui.AgentStyle(string(agent)).Render(
-		llm.AgentEmoji(agent) + " " + string(agent))
-	header := badge + " " + ui.ThinkStyle.Render("thinking...")
-	m.history = append(m.history, header+"\n")
+	m.thinkLineCount = 0
+	m.thinkStr = ""
+	m.thinkDirty = false
+	m.thinkAgent = agent
+	if !m.verboseMode {
+		// Quiet mode: push a single placeholder line we'll update in-place
+		badge := ui.AgentStyle(string(agent)).Render(
+			llm.AgentEmoji(agent) + " " + string(agent))
+		m.history = append(m.history, badge+" "+ui.ThinkStyle.Render("processing…"))
+		m.thinkIdx = len(m.history) - 1
+		m.updateViewport()
+		return
+	}
+	m.history = append(m.history, m.renderLiveThinkBlock())
 	m.thinkIdx = len(m.history) - 1
 	m.updateViewport()
 }
 
 func (m *model) appendToThink(chunk string) {
-	if m.thinkIdx >= 0 && m.thinkIdx < len(m.history) {
-		// Strip ReAct markers for display
-		clean := chunk
-		clean = strings.ReplaceAll(clean, "THOUGHT:", "")
-		clean = strings.ReplaceAll(clean, "THOUGHT :", "")
-		clean = strings.ReplaceAll(clean, "ACTION:", "")
-		clean = strings.ReplaceAll(clean, "ACTION :", "")
-		m.history[m.thinkIdx] += ui.ThinkStyle.Render(clean)
-		m.updateViewport()
+	if m.thinkIdx < 0 || m.thinkIdx >= len(m.history) {
+		return
 	}
+	if !m.verboseMode {
+		// Count suppressed lines; update placeholder with rolling line count
+		m.thinkLineCount += strings.Count(chunk, "\n")
+		return
+	}
+	clean := chunk
+	clean = strings.ReplaceAll(clean, "THOUGHT:", "")
+	clean = strings.ReplaceAll(clean, "THOUGHT :", "")
+	clean = strings.ReplaceAll(clean, "ACTION:", "")
+	clean = strings.ReplaceAll(clean, "ACTION :", "")
+
+	m.thinkStr += clean
+	m.thinkDirty = true
+	m.updateViewport()
 }
 
 func (m *model) endThinkBlock() {
+	if m.thinkIdx >= 0 && m.thinkIdx < len(m.history) {
+		agent := m.thinkAgent
+		if agent == "" {
+			agent = m.activeAgent
+		}
+		badge := ui.AgentStyle(string(agent)).Render(llm.AgentEmoji(agent) + " " + string(agent))
+
+		if !m.verboseMode {
+			status := "processed"
+			if m.thinkLineCount > 0 {
+				status = fmt.Sprintf("processed %d streamed update(s)", m.thinkLineCount)
+			}
+			m.history[m.thinkIdx] = badge + " " + ui.ThinkStyle.Render(status)
+			m.updateViewport()
+		} else if m.thinkStr != "" {
+			clean := strings.TrimSpace(m.thinkStr)
+			if clean != "" {
+				header := badge + " › " + ui.ThinkStyle.Render("thinking finished")
+				m.history[m.thinkIdx] = header + "\n" + renderMarkdown(clean)
+				m.updateViewport()
+			}
+		}
+	}
 	m.thinkIdx = -1
+	m.thinkStr = ""
+	m.thinkDirty = false
+	m.thinkLineCount = 0
+	m.thinkAgent = ""
 }
 
 func truncate(s string, max int) string {
@@ -206,8 +996,6 @@ func truncate(s string, max int) string {
 	}
 	return s[:max] + "…"
 }
-
-// ── queue / PTY (legacy) ─────────────────────────────────────────────────────
 
 func (m *model) startPTY(cmd *exec.Cmd, cleanup func()) tea.Cmd {
 	master, readCmd, err := apptty.Start(cmd)
@@ -222,7 +1010,7 @@ func (m *model) startPTY(cmd *exec.Cmd, cleanup func()) tea.Cmd {
 	m.ptyCmd = cmd
 	m.ptyCleanup = cleanup
 	m.running = true
-	m.history = append(m.history, ui.WarnStyle.Render("▶ running")+"  (ctrl+d → EOF)\n")
+	m.history = append(m.history, "[PTY_BLOCK]"+ui.WarnStyle.Render("► running")+"  (ctrl+d → EOF)\n")
 	m.runOutputIdx = len(m.history) - 1
 	m.updateViewport()
 	return readCmd
@@ -238,16 +1026,56 @@ func (m *model) drainQueue() tea.Cmd {
 			m.review = &toolReview{req: req, selected: optAccept}
 			return nil
 		}
+
+		// Capture old content for diff preview BEFORE executing file tools
+		var oldContent string
+		switch req.Tool {
+		case "write_file", "edit_file":
+			oldContent, _ = m.registry.FS.ReadFile(req.Path)
+		}
+
 		m.pendingQueue = m.pendingQueue[1:]
 		res := m.registry.Execute(req)
 		if res.ExecCmd != nil {
 			return m.startPTY(res.ExecCmd, res.Cleanup)
 		}
-		if res.Output != "" {
-			m.pushOutput("[tool] " + res.Output)
+
+		// Emit inline diff for file-write operations
+		switch req.Tool {
+		case "create_file":
+			diffStr := syntax.DiffView(oldContent, req.Content, req.Path)
+			header := lipgloss.NewStyle().Foreground(lipgloss.Color("2")).Bold(true).Render("▪ "+req.Path) + "  " + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render("(create_file)")
+			box := lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("2")).PaddingLeft(1).PaddingRight(1).Render(header + "\n" + diffStr)
+			m.pushOutput(box)
+		case "write_file":
+			diffStr := syntax.DiffView(oldContent, req.Content, req.Path)
+			header := lipgloss.NewStyle().Foreground(lipgloss.Color("205")).Bold(true).Render("▪ "+req.Path) + "  " + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render("(write_file)")
+			box := lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("205")).PaddingLeft(1).PaddingRight(1).Render(header + "\n" + diffStr)
+			m.pushOutput(box)
+		case "edit_file":
+			newContent, _ := m.registry.FS.ReadFile(req.Path)
+			diffStr := syntax.DiffView(oldContent, newContent, req.Path)
+			header := lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Bold(true).Render("✎ "+req.Path) + "  " + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render("(edit_file)")
+			box := lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("214")).PaddingLeft(1).PaddingRight(1).Render(header + "\n" + diffStr)
+			m.pushOutput(box)
+		case "delete_file":
+			header := lipgloss.NewStyle().Foreground(lipgloss.Color("1")).Bold(true).Render("⨯ "+req.Path) + "  " + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render("(delete_file)")
+			box := lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("1")).PaddingLeft(1).PaddingRight(1).Render(header)
+			m.pushOutput(box)
+		default:
+			if res.Output != "" {
+				header := lipgloss.NewStyle().Foreground(lipgloss.Color("33")).Bold(true).Render("› " + req.Tool)
+				box := lipgloss.NewStyle().
+					Border(lipgloss.NormalBorder()).
+					BorderForeground(lipgloss.Color("240")).
+					Padding(0, 1).
+					Render(header + "\n\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("250")).Render(res.Output))
+				m.pushOutput(box)
+			}
 		}
 	}
 	return nil
+
 }
 
 func (m *model) confirmReview(opt reviewOpt) tea.Cmd {
@@ -273,35 +1101,112 @@ func (m *model) confirmReview(opt reviewOpt) tea.Cmd {
 	return nil
 }
 
-// ── Update ────────────────────────────────────────────────────────────────────
+func moveIndex(current, delta, length int) int {
+	if length <= 0 {
+		return 0
+	}
+	current += delta
+	if current < 0 {
+		return 0
+	}
+	if current >= length {
+		return length - 1
+	}
+	return current
+}
+
+// ── Update ──────────────────────────────────────────────────────────────
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 
 	switch msg := msg.(type) {
 
+	case dbReadyMsg:
+		if msg.err != nil {
+			return m, nil
+		}
+		m.db = msg.db
+		m.dashItems = msg.items
+		// Load saved theme name so settings view cursor is correct.
+		if m.db != nil {
+			if name, ok, _ := m.db.GetSetting(context.Background(), "theme"); ok && name != "" {
+				m.themeName = name
+			} else {
+				m.themeName = "default"
+			}
+		}
+		return m, nil
+
+	case usageLoadedMsg:
+		m.usageLogs = msg.logs
+		m.usageTotalIn = msg.totalIn
+		m.usageTotalOut = msg.totalOut
+		return m, nil
+
+	case qdrantReadyMsg:
+		if msg.err == nil {
+			return m, m.indexProject()
+		}
+		return m, nil
+
+	case indexMsg:
+		// indexing completed in background — no UI action needed
+		return m, nil
+
 	case spinner.TickMsg:
+		m.syncViewportIfNeeded(false)
+		m.viewDirty = true // spinner frame changed
+
 		if m.loading || m.running {
 			m.spinner, cmd = m.spinner.Update(msg)
-			return m, cmd
+			m.nonVerboseSpinner, _ = m.nonVerboseSpinner.Update(msg)
+			return m, tea.Batch(cmd, m.nonVerboseSpinner.Tick)
 		}
+		return m, m.nonVerboseSpinner.Tick
 
 	case tea.WindowSizeMsg:
+		followBottom := m.viewport.AtBottom()
 		m.width = msg.Width
 		m.height = msg.Height
 		m.resizeView()
+		m.syncViewportNow(followBottom)
+		m.viewDirty = true
 
 	case tea.MouseMsg:
+		if msg.Action == tea.MouseActionMotion {
+			return m, nil
+		}
+
 		switch msg.Button {
 		case tea.MouseButtonWheelUp:
-			m.viewport.LineUp(3)
+			switch m.viewMode {
+			case ViewChat:
+				m.viewport.LineUp(2)
+				m.viewDirty = true
+			case ViewDashboard:
+				m.dashCursor = moveIndex(m.dashCursor, -1, len(m.dashItems))
+			case ViewSettings:
+				m.settingsCursor = moveIndex(m.settingsCursor, -1, len(ui.ThemeOrder))
+			case ViewMCP:
+				m.mcpCursor = moveIndex(m.mcpCursor, -1, len(m.mcpManager.Statuses()))
+			}
 			return m, nil
 		case tea.MouseButtonWheelDown:
-			m.viewport.LineDown(3)
+			switch m.viewMode {
+			case ViewChat:
+				m.viewport.LineDown(2)
+				m.viewDirty = true
+			case ViewDashboard:
+				m.dashCursor = moveIndex(m.dashCursor, 1, len(m.dashItems))
+			case ViewSettings:
+				m.settingsCursor = moveIndex(m.settingsCursor, 1, len(ui.ThemeOrder))
+			case ViewMCP:
+				m.mcpCursor = moveIndex(m.mcpCursor, 1, len(m.mcpManager.Statuses()))
+			}
 			return m, nil
 		case tea.MouseButtonLeft:
-			if (msg.Action == tea.MouseActionPress || msg.Action == tea.MouseActionRelease) &&
-				len(m.suggestions) > 0 {
+			if m.viewMode == ViewChat && msg.Action == tea.MouseActionPress && len(m.suggestions) > 0 {
 				sugTop := m.height - 1 - 3 - 1 - len(m.suggestions)
 				if idx := msg.Y - sugTop; idx >= 0 && idx < len(m.suggestions) {
 					m.selectedSug = idx
@@ -311,7 +1216,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
-	// ── PTY events ───────────────────────────────────────────────────────
 	case apptty.OutputMsg:
 		if m.runOutputIdx < len(m.history) {
 			m.history[m.runOutputIdx] += string(msg)
@@ -334,12 +1238,33 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.running = false
 		if m.runOutputIdx < len(m.history) {
-			m.history[m.runOutputIdx] += ui.StatusStyle.Render("\n▶ done")
+			m.history[m.runOutputIdx] += ui.StatusStyle.Render("\n► done")
 			m.updateViewport()
 		}
-		return m, m.drainQueue()
 
-	// ── ReAct: live thinking stream ──────────────────────────────────────
+		cmd := m.drainQueue()
+		if cmd != nil {
+			return m, cmd
+		}
+
+		// Queue is empty. If a sub-agent was executing this queue and its react loop is done, return to Zeus.
+		if m.reactCh == nil && m.activeAgent != llm.AgentZeus && m.activeAgent != "" {
+			m.activeAgent = llm.AgentZeus
+			m.loading = true
+
+			prompt := fmt.Sprintf("Sub-agent has finished its PTY tool execution. Analyze the outcome, call complete_step for your current task, and either delegate the next step or provide a final ANSWER to the user.")
+
+			if m.taskGraph != nil && m.taskGraph.Root != nil {
+				m.activeTaskID = m.taskGraph.Root.ID
+			}
+
+			ch, reactCmd := llm.StartReact(m.client, llm.AgentZeus, prompt, m.buildChatContext(), nil, m.mcpToolDescs(), m.executor)
+			m.reactCh = ch
+			return m, tea.Batch(reactCmd, m.spinner.Tick)
+		}
+
+		return m, nil
+
 	case llm.ThinkChunkMsg:
 		if m.thinkIdx < 0 {
 			m.startThinkBlock(msg.Agent)
@@ -348,22 +1273,41 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.appendToThink(msg.Chunk)
 		return m, llm.WaitReact(m.reactCh)
 
-	// ── ReAct: agent calls a tool ────────────────────────────────────────
 	case llm.ToolCallMsg:
 		m.endThinkBlock()
 		badge := ui.AgentStyle(string(msg.Agent)).Render(llm.AgentEmoji(msg.Agent))
-		m.pushOutput(badge + " " + ui.ToolExecStyle.Render("🔧 "+msg.Tool) +
-			"  " + ui.StatusStyle.Render(truncate(msg.Display, 80)))
+		actionStr := humanizeAction(msg.Tool, msg.Args)
+		parsedMsg := badge + " " + renderMarkdown(actionStr)
+		m.pushOutput(parsedMsg)
+		if tid := m.activeTaskID; tid != "" {
+			m.taskGraph.AddToolCall(tid, msg.Tool+": "+truncate(msg.Display, 40))
+		}
 		return m, llm.WaitReact(m.reactCh)
 
-	// ── ReAct: tool result ───────────────────────────────────────────────
+	case llm.TaskPlanMsg:
+		steps := msg.Steps
+		if len(steps) > 0 {
+			parentID := m.activeTaskID
+			if parentID == "" && m.taskGraph.Root != nil {
+				parentID = m.taskGraph.Root.ID
+			}
+			m.taskGraph.AddPlannedSteps(parentID, steps)
+			m.taskGraph.ActivateNextPending()
+		}
+		return m, llm.WaitReact(m.reactCh)
+
+	case llm.TaskStepDoneMsg:
+		m.taskGraph.CompleteStepByLabel(msg.Step)
+		m.taskGraph.ActivateNextPending()
+		return m, llm.WaitReact(m.reactCh)
+
 	case llm.ToolResultMsg:
-		m.pushOutput(ui.ObservationStyle.Render("📋 " + truncate(msg.Result, 500)))
-		// Start a new think block for the next step
+		rendered := renderToolResult(msg.Tool, msg.Args, msg.Result)
+		m.pushOutput(rendered)
+		m.appendChatLog("tool:" + msg.Tool + " → " + truncate(msg.Result, 150))
 		m.startThinkBlock(msg.Agent)
 		return m, llm.WaitReact(m.reactCh)
 
-	// ── ReAct: agent delegates ───────────────────────────────────────────
 	case llm.ReactDelegateMsg:
 		m.endThinkBlock()
 		m.pushAgentOutput(msg.From,
@@ -371,19 +1315,35 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				llm.AgentEmoji(msg.Target), string(msg.Target))))
 		m.pushOutput(ui.ThinkStyle.Render("  task: " + msg.Task))
 
-		// Start sub-agent ReAct loop
+		if m.activeTaskID != "" {
+			m.taskGraph.SetStatus(m.activeTaskID, ui.TaskDone)
+		}
+		parentID := m.activeTaskID
+		if parentID == "" && m.taskGraph.Root != nil {
+			parentID = m.taskGraph.Root.ID
+		}
+		childID := m.taskGraph.AddChild(parentID, string(msg.Target), truncate(msg.Task, 50))
+		m.taskGraph.SetStatus(childID, ui.TaskRunning)
+		m.activeTaskID = childID
+
 		m.activeAgent = msg.Target
-		ch, reactCmd := llm.StartReact(m.client, msg.Target, msg.Task, msg.Context, m.executor)
+		ch, reactCmd := llm.StartReact(m.client, msg.Target, msg.Task, msg.Context, nil, m.mcpToolDescs(), m.executor)
 		m.reactCh = ch
 		return m, tea.Batch(reactCmd, m.spinner.Tick)
 
-	// ── ReAct: final answer ──────────────────────────────────────────────
 	case llm.ReactAnswerMsg:
 		m.endThinkBlock()
 		m.loading = false
 		m.reactCh = nil
 
+		if m.activeTaskID != "" {
+			m.taskGraph.SetStatus(m.activeTaskID, ui.TaskDone)
+		}
+
 		text := strings.TrimSpace(msg.Text)
+		if text != "" {
+			m.appendChatLog(string(msg.Agent) + ": " + truncate(text, 150))
+		}
 		m.suggestions = nil
 		m.selectedSug = -1
 
@@ -393,30 +1353,239 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.resizeView()
 
-		// Check for tool calls in the answer (backward compat)
+		if text != "" {
+			humanizedText := humanizeToolJSON(text)
+			m.pushAgentOutput(msg.Agent, renderMarkdown(humanizedText))
+			// Persist assistant response and log token usage.
+			if m.db != nil && m.activeChatID != 0 {
+				_ = m.db.SaveMessage(context.Background(), m.activeChatID, "assistant", text)
+			}
+			if m.db != nil && (m.sessionIn > 0 || m.sessionOut > 0) {
+				_ = m.db.LogUsage(context.Background(), string(msg.Agent), m.curInputTokens, m.curOutputTokens)
+			}
+		}
+
 		if reqs := extractToolRequests(text); len(reqs) > 0 {
 			m.pushAgentOutput(msg.Agent, fmt.Sprintf("executing %d tool(s)...", len(reqs)))
 			m.pendingQueue = reqs
-			return m, m.drainQueue()
-		}
-		if text != "" {
-			m.pushAgentOutput(msg.Agent, ui.AnswerStyle.Render(text))
+			cmd := m.drainQueue()
+			// If executing a tool natively returns a tea.Cmd (like running PTY), dispatch it.
+			// But for sub-agents, we must ensure Zeus kicks back in AFTER the PTY queue finishes.
+			// m.drainQueue doesn't inherently loop back to LLM if it's not a tool call msg.
+			// To fix this gracefully without breaking PTY loops, we process the queue,
+			// and then immediately drop down to the Zeus orchestration handoff below.
+			if cmd != nil {
+				return m, cmd // Wait, if it's PTY, returning cmd means we pause.
+				// We actually need a way to resume Zeus after PTY finishes (in apptty.DoneMsg).
+			}
 		}
 
-	// ── ReAct: done ──────────────────────────────────────────────────────
+		// ORCHESTRATION LOOP FIX:
+		// If the worker was a sub-agent (not Zeus), control MUST return to Zeus to continue the master plan!
+		if msg.Agent != llm.AgentZeus {
+			m.activeAgent = llm.AgentZeus
+			m.loading = true
+
+			prompt := fmt.Sprintf("Sub-agent %s has finished its delegated execution. Analyze the outcome, call complete_step for your current task, and either delegate the next step or provide a final ANSWER to the user.", msg.Agent)
+
+			if m.taskGraph != nil && m.taskGraph.Root != nil {
+				m.activeTaskID = m.taskGraph.Root.ID
+			}
+
+			ch, reactCmd := llm.StartReact(m.client, llm.AgentZeus, prompt, m.buildChatContext(), nil, m.mcpToolDescs(), m.executor)
+			m.reactCh = ch
+			return m, tea.Batch(reactCmd, m.spinner.Tick)
+		}
+
 	case llm.ReactDoneMsg:
 		m.endThinkBlock()
 		m.loading = false
 		m.reactCh = nil
 
+	case llm.ReactStepLimitMsg:
+		m.endThinkBlock()
+		m.loading = false
+		m.reactCh = nil
+		if m.activeTaskID != "" {
+			m.taskGraph.SetStatus(m.activeTaskID, ui.TaskFailed)
+		}
+		m.pushAgentOutput(msg.Agent, ui.WarnStyle.Render(
+			fmt.Sprintf("⚠ Reached %d steps — asking Zeus to re-plan...", msg.StepsDone)))
+
+		recoveryPrompt := fmt.Sprintf(
+			"The agent %s hit the step limit (%d steps) while working on:\n\n%s\n\nLast known thought: %s\n\nReview what was accomplished and what still needs to be done. Re-delegate or continue the work.",
+			msg.Agent, msg.StepsDone, msg.Prompt, msg.LastThought,
+		)
+		ctx := m.buildChatContext()
+		childID := m.taskGraph.AddChild(m.activeTaskID, "Zeus", "re-planning after step limit")
+		m.taskGraph.SetStatus(childID, ui.TaskRunning)
+		m.activeTaskID = childID
+		ch, reactCmd := llm.StartReact(m.client, llm.AgentZeus, recoveryPrompt, ctx, nil, m.mcpToolDescs(), m.executor)
+		m.reactCh = ch
+		m.loading = true
+		return m, tea.Batch(reactCmd, m.spinner.Tick)
+
 	case llm.ReactErrorMsg:
 		m.endThinkBlock()
 		m.loading = false
 		m.reactCh = nil
-		m.pushAgentOutput(msg.Agent, "Error: "+msg.Err.Error())
+		if m.activeTaskID != "" {
+			m.taskGraph.SetStatus(m.activeTaskID, ui.TaskFailed)
+		}
+		errBox := lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(brandDanger).
+			Foreground(brandDanger).
+			Bold(true).
+			Padding(0, 2).
+			Render("!  " + string(msg.Agent) + " Error\n\n" + msg.Err.Error())
+		m.pushOutput(errBox)
 
-	// ── Key events ───────────────────────────────────────────────────────
+	case chatHistoryMsg:
+		if len(msg.messages) == 0 {
+			return m, nil
+		}
+		themisStyle := lipgloss.NewStyle().Foreground(brandSecondary).Bold(true)
+		for _, hm := range msg.messages {
+			switch hm.Role {
+			case "user":
+				m.pushOutput("You > " + hm.Content)
+			case "assistant":
+				badge := themisStyle.Render("● Themis")
+				m.pushOutput(badge + " ›\n" + renderMarkdown(hm.Content))
+			}
+		}
+		m.pushOutput(lipgloss.NewStyle().Foreground(brandDim).Italic(true).Render("── history above, new messages below ──"))
+		return m, nil
+
+	case worker.ProgressMsg:
+		// background worker updates, re-render tasks view
+		return m, nil
+
+	case mcpReadyMsg:
+		// MCP servers started in background; no UI action needed.
+		return m, nil
+
+	case llm.TokenUpdateMsg:
+		m.curInputTokens = msg.InputTokens
+		m.curOutputTokens = msg.OutputTokens
+		m.tokenStreaming = !msg.IsFinal
+		if msg.IsFinal {
+			m.sessionIn += msg.InputTokens
+			m.sessionOut += msg.OutputTokens
+		}
+		// RE-SUBSCRIBE to the stream!
+		return m, llm.WaitReact(m.reactCh)
+
+		case transcriptionMsg:
+		m.loading = false
+		if msg.err != nil {
+			m.pushOutput("STT Error: " + msg.err.Error())
+		} else if msg.text != "" {
+			cur := m.input.Value()
+			if cur != "" && !strings.HasSuffix(cur, " ") {
+				cur += " "
+			}
+			m.input.SetValue(cur + msg.text)
+			m.input.CursorEnd()
+		}
+		return m, nil
+
+	case imagePickedMsg:
+		if msg.path != "" {
+			m.pendingImages = append(m.pendingImages, msg.path)
+			m.pushOutput(fmt.Sprintf("+ Image attached: %s", filepath.Base(msg.path)))
+		}
+		return m, nil
+
 	case tea.KeyMsg:
+		// ── Global quit ──
+		if msg.String() == "ctrl+c" {
+			m.quit = true
+			return m, tea.Quit
+		}
+
+		// ── View switching ──
+		switch msg.String() {
+		case "ctrl+t":
+			m.viewMode = ViewTasks
+			return m, nil
+		case "ctrl+p":
+			m.viewMode = ViewMCP
+			return m, nil
+		case "ctrl+s":
+			m.viewMode = ViewSettings
+			// Set cursor to current theme index.
+			for i, name := range ui.ThemeOrder {
+				if name == m.themeName {
+					m.settingsCursor = i + 3
+				}
+			}
+			return m, m.loadUsageData()
+				case "ctrl+r":
+			if m.viewMode == ViewChat {
+				if !m.isRecording {
+					if err := audio.StartRecording("/tmp/voice.wav"); err == nil {
+						m.isRecording = true
+					} else {
+						m.pushOutput("Audio Error: " + err.Error())
+					}
+					return m, nil
+				} else {
+					audio.StopRecording()
+					m.isRecording = false
+					m.loading = true
+					return m, func() tea.Msg {
+						t, e := audio.Transcribe(context.Background(), m.grokInput.Value(), "/tmp/voice.wav")
+						return transcriptionMsg{text: t, err: e}
+					}
+				}
+			}
+		case "ctrl+o":
+			return m, pickImageFile()
+		case "ctrl+v":
+			m.verboseMode = !m.verboseMode
+			if m.verboseMode {
+				banner := lipgloss.NewStyle().
+					Foreground(lipgloss.Color("40")).
+					Bold(true).
+					Render("● Verbose mode ON — full agent thinking shown")
+				m.pushOutput(banner)
+			} else {
+				banner := lipgloss.NewStyle().
+					Foreground(lipgloss.Color("99")).
+					Bold(true).
+					Render("◉ Quiet mode ON — compact loaders active  [ctrl+v to restore]")
+				m.pushOutput(banner)
+			}
+			return m, nil
+		}
+
+		// ── MCP view ──
+		if m.viewMode == ViewMCP {
+			return m.updateMCPView(msg)
+		}
+
+		// ── Settings view ──
+		if m.viewMode == ViewSettings {
+			return m.updateSettings(msg)
+		}
+
+		// ── Dashboard mode ──
+		if m.viewMode == ViewDashboard {
+			return m.updateDashboard(msg)
+		}
+
+		// ── Tasks mode ──
+		if m.viewMode == ViewTasks {
+			if msg.String() == "esc" {
+				m.viewMode = ViewDashboard
+				return m, nil
+			}
+			return m, nil
+		}
+
+		// ── Chat mode below ──
 		if m.running && m.ptyMaster != nil {
 			m.ptyMaster.Write(apptty.KeyToBytes(msg.String()))
 			return m, nil
@@ -436,11 +1605,16 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, m.confirmReview(m.review.selected)
 			case "y":
 				return m, m.confirmReview(optAccept)
-			case "n", "esc":
+			case "n":
 				return m, m.confirmReview(optReject)
 			case "a":
 				return m, m.confirmReview(optAcceptAll)
 			}
+			return m, nil
+		}
+
+		if msg.String() == "esc" {
+			m.viewMode = ViewDashboard
 			return m, nil
 		}
 
@@ -501,7 +1675,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
-		// ── Submit ────────────────────────────────────────────────────────
 		if key.Matches(msg, ui.Keys.Submit) {
 			if m.loading {
 				return m, nil
@@ -510,33 +1683,443 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if userPrompt == "" {
 				return m, nil
 			}
+
+			// Expand continuation prompts into full task descriptions
+			effectivePrompt := userPrompt
+			if isContinuation(userPrompt) && m.lastUserPrompt != "" {
+				effectivePrompt = "Continue the previous task: " + m.lastUserPrompt +
+					"\n\nThe user said: " + userPrompt
+			} else {
+				m.lastUserPrompt = userPrompt
+			}
+
+			m.appendChatLog("User: " + userPrompt)
 			m.pushOutput("You > " + userPrompt)
 			m.input.SetValue("")
 			m.loading = true
+
+			// Persist message to DB — create chat on first message if needed.
+			if m.db != nil {
+				if m.activeChatID == 0 {
+					title := userPrompt
+					if len(title) > 60 {
+						title = title[:57] + "…"
+					}
+					if id, err := m.db.CreateChat(context.Background(), m.activeProjectID, title); err == nil {
+						m.activeChatID = int(id)
+						m.dashItems = buildDashItems(m.db)
+					}
+				}
+				if m.activeChatID != 0 {
+					_ = m.db.SaveMessage(context.Background(), m.activeChatID, "user", userPrompt)
+					_ = m.db.TouchChat(context.Background(), m.activeChatID)
+				}
+			}
+			m.curInputTokens = 0
+			m.curOutputTokens = 0
+			m.tokenStreaming = false
 			m.activeAgent = llm.AgentZeus
 			m.suggestions = nil
 			m.selectedSug = -1
 			m.resizeView()
 
-			// Start ReAct loop with Zeus
-			ch, reactCmd := llm.StartReact(m.client, llm.AgentZeus, userPrompt, "", m.executor)
+			m.taskGraph = ui.NewTaskGraph()
+			rootID := m.taskGraph.AddRoot("Zeus", truncate(effectivePrompt, 50))
+			m.activeTaskID = rootID
+
+			chatCtx := m.buildChatContext()
+			ep := effectivePrompt   // capture for closure
+			imgs := m.pendingImages // capture images; clear from model
+			m.pendingImages = nil
+
+			// Build combined context: chat history + Qdrant vector search
+			ch := make(chan tea.Msg, 32)
 			m.reactCh = ch
-			return m, tea.Batch(reactCmd, m.spinner.Tick)
+			return m, tea.Batch(
+				m.spinner.Tick,
+				llm.WaitReact(ch),
+				func() tea.Msg {
+					var ctxParts []string
+					// Skip chatLog when images are attached — previous image descriptions
+					// in the log cause the LLM to describe the wrong image.
+					if chatCtx != "" && len(imgs) == 0 {
+						ctxParts = append(ctxParts, chatCtx)
+					}
+					if m.activeProjectID != 0 && m.qClient != nil {
+						if vc, err := m.qClient.SearchContext(context.Background(), m.activeProjectID, ep); err == nil && vc != "" {
+							ctxParts = append(ctxParts, "Relevant project files:\n"+vc)
+						}
+					}
+					combinedCtx := strings.Join(ctxParts, "\n\n")
+					go llm.RunReact(m.client, llm.AgentZeus, ep, combinedCtx, imgs, m.mcpToolDescs(), m.executor, ch)
+					return nil
+				},
+			)
 		}
 
 		m.input, cmd = m.input.Update(msg)
+
+		// Protective Regex Filter:
+		// If terminal latency caused SGR mouse bytes to bypass bubbletea's
+		// internal mouse parser and dump as string keys into our textarea,
+		// we instantly vaporize them here so they never show up.
+		val := m.input.Value()
+		if strings.Contains(val, "[<") {
+			if mouseEscapePattern.MatchString(val) {
+				m.input.SetValue(mouseEscapePattern.ReplaceAllString(val, ""))
+			}
+		}
+
 		return m, cmd
 	}
 
 	return m, nil
 }
 
-// ── View ──────────────────────────────────────────────────────────────────────
+// ── Dashboard Update ────────────────────────────────────────────────────
+
+func (m model) updateDashboard(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	// If creating a new project name
+	if m.dashCreating {
+		switch msg.String() {
+		case "esc":
+			m.dashCreating = false
+			m.dashInput.SetValue("")
+			return m, nil
+		case "enter":
+			name := strings.TrimSpace(m.dashInput.Value())
+			if name != "" && m.db != nil {
+				wd, _ := os.Getwd()
+				id, _ := m.db.CreateProject(context.Background(), name, wd)
+				m.dashItems = buildDashItems(m.db)
+				m.dashCursor = 0
+				if id > 0 {
+					m.activeProjectID = int(id)
+					m.activeProjectPath = wd
+				}
+			}
+			m.dashCreating = false
+			m.dashInput.SetValue("")
+			return m, m.indexProject()
+		default:
+			var cmd tea.Cmd
+			m.dashInput, cmd = m.dashInput.Update(msg)
+			return m, cmd
+		}
+	}
+
+	switch msg.String() {
+	case "up", "k":
+		if m.dashCursor > 0 {
+			m.dashCursor--
+		}
+	case "down", "j":
+		if m.dashCursor < len(m.dashItems)-1 {
+			m.dashCursor++
+		}
+	case "enter":
+		if m.dashCursor < len(m.dashItems) {
+			item := m.dashItems[m.dashCursor]
+			switch item.kind {
+			case "project":
+				// open project → switch to chat
+				if m.db != nil {
+					_ = m.db.TouchProject(context.Background(), item.id)
+					chats, err := m.db.ListChats(context.Background(), item.id)
+					if err == nil && len(chats) > 0 {
+						// Resume most recent chat
+						m.activeChatID = chats[0].ID
+						_ = m.db.TouchChat(context.Background(), m.activeChatID)
+					} else {
+						// Only create a new one if no chats exist
+						if id, err := m.db.CreateChat(context.Background(), item.id, "Session"); err == nil {
+							m.activeChatID = int(id)
+						}
+					}
+				}
+				m.activeProjectID = item.projectID
+				m.activeProjectPath = item.path
+				m.viewMode = ViewChat
+				m.input.Focus()
+				m.pushOutput(dashSubtitle.Render("▪ Opened project: " + item.label))
+				return m, tea.Batch(m.indexProject(), m.loadChatHistory(m.activeChatID))
+			case "chat":
+				if m.db != nil {
+					_ = m.db.TouchChat(context.Background(), item.id)
+				}
+				m.activeChatID = item.id
+				m.activeProjectID = item.projectID
+				m.viewMode = ViewChat
+				m.input.Focus()
+				m.pushOutput(dashSubtitle.Render("· Resumed chat: " + item.label))
+				return m, m.loadChatHistory(item.id)
+			case "action":
+				if strings.Contains(item.label, "New Project") {
+					m.dashCreating = true
+					m.dashInput.Focus()
+				} else if strings.Contains(item.label, "New Chat") {
+					m.activeChatID = 0
+					if m.db != nil {
+						if id, err := m.db.CreateChat(context.Background(), m.activeProjectID, "New Chat"); err == nil {
+							m.activeChatID = int(id)
+						}
+					}
+					m.viewMode = ViewChat
+					m.input.Focus()
+					m.pushOutput(dashSubtitle.Render("· New chat session started"))
+				} else if strings.Contains(item.label, "MCP") {
+					m.viewMode = ViewMCP
+				}
+			}
+		}
+	case "n":
+		m.dashCreating = true
+		m.dashInput.Focus()
+	}
+
+	return m, nil
+}
+
+// ── View ────────────────────────────────────────────────────────────────
 
 func (m model) View() string {
 	if m.quit {
 		return ""
 	}
+
+	switch m.viewMode {
+	case ViewDashboard:
+		return m.renderDashboard()
+	case ViewTasks:
+		return m.renderTasks()
+	case ViewMCP:
+		return m.renderMCPView()
+	case ViewSettings:
+		return m.renderSettings()
+	default:
+		// Cache renderChat() output — it's extremely expensive due to
+		// taskGraph.Render(), fitBlock(), and lipgloss.Join* running
+		// on every single View() call (30-50x/sec during streaming).
+		if !m.viewDirty && m.viewCache != "" {
+			return m.viewCache
+		}
+		m.viewCache = m.renderChat()
+		m.viewDirty = false
+		return m.viewCache
+	}
+}
+
+// ── Dashboard View ──────────────────────────────────────────────────────
+
+func (m model) renderDashboard() string {
+	w := m.width
+	if w <= 0 {
+		w = 80
+	}
+	h := m.height
+	if h <= 0 {
+		h = 24
+	}
+
+	var sb strings.Builder
+
+	// Logo with gradient
+	logoStyle := lipgloss.NewStyle().
+		Foreground(brandPrimary).
+		Bold(true)
+	sb.WriteString(logoStyle.Render(logoArt))
+
+	sb.WriteString("\n\n")
+
+	// Separator
+	sep := lipgloss.NewStyle().Foreground(brandDim).Render(strings.Repeat("─", min(w-8, 70)))
+	sb.WriteString("  " + sep + "\n\n")
+
+	// Reset and render the actual items
+	sb.Reset()
+	sb.WriteString(logoStyle.Render(logoArt))
+	sb.WriteString("\n")
+	sb.WriteString("\n\n")
+	sb.WriteString("  " + sep + "\n\n")
+
+	maxItems := h - 18
+	if maxItems < 5 {
+		maxItems = 5
+	}
+	startIdx := 0
+	endIdx := len(m.dashItems)
+
+	if len(m.dashItems) > maxItems {
+		startIdx = m.dashCursor - maxItems/2
+		if startIdx < 0 {
+			startIdx = 0
+		}
+		endIdx = startIdx + maxItems
+		if endIdx > len(m.dashItems) {
+			endIdx = len(m.dashItems)
+			startIdx = endIdx - maxItems
+			if startIdx < 0 {
+				startIdx = 0
+			}
+		}
+	}
+
+	lastKind := ""
+	for i := startIdx; i < endIdx; i++ {
+		item := m.dashItems[i]
+		// Section headers
+		if item.kind != lastKind {
+			switch item.kind {
+			case "project":
+				sb.WriteString("  " + dashSectionTitle.Render("[ PROJECTS ]") + "\n")
+			case "chat":
+				if lastKind != "" {
+					sb.WriteString("\n")
+				}
+				sb.WriteString("  " + dashSectionTitle.Render("[ RECENT CHATS ]") + "\n")
+			case "action":
+				sb.WriteString("\n  " + sep + "\n")
+			}
+			lastKind = item.kind
+		}
+
+		cursor := "  "
+		style := dashItemNormal
+		if i == m.dashCursor {
+			cursor = "❯ "
+			style = dashItemSelected
+		}
+
+		label := style.Render(item.label)
+		desc := lipgloss.NewStyle().Foreground(brandDim).Render("  " + item.desc)
+		sb.WriteString(cursor + label + desc + "\n")
+	}
+
+	// Creating a new project?
+	if m.dashCreating {
+		sb.WriteString("\n")
+		inputBox := dashBorder.Copy().
+			BorderForeground(brandAccent).
+			Width(min(w-10, 60)).
+			Render(
+				dashSectionTitle.Render("Enter project name:") + "\n" +
+					m.dashInput.View(),
+			)
+		sb.WriteString("  " + inputBox + "\n")
+	}
+
+	// Qdrant status indicator
+	var qdrantBadge string
+	switch m.qdrant.GetStatus() {
+	case qdrant.StatusReady:
+		qdrantBadge = lipgloss.NewStyle().Foreground(brandSuccess).Bold(true).Render("● Qdrant")
+	case qdrant.StatusDownloading:
+		qdrantBadge = lipgloss.NewStyle().Foreground(brandAccent).Render("◌ Qdrant downloading...")
+	case qdrant.StatusStarting:
+		qdrantBadge = lipgloss.NewStyle().Foreground(brandAccent).Render("◌ Qdrant starting...")
+	case qdrant.StatusFailed:
+		errStr := ""
+		if e := m.qdrant.LastError(); e != nil {
+			errStr = " (" + truncate(e.Error(), 40) + ")"
+		}
+		qdrantBadge = lipgloss.NewStyle().Foreground(brandDanger).Bold(true).Render("✗ Qdrant" + errStr)
+	default:
+		qdrantBadge = lipgloss.NewStyle().Foreground(brandDim).Render("○ Qdrant")
+	}
+	// MCP status badges
+	mcpStatuses := m.mcpManager.Statuses()
+	var mcpReady, mcpTotal int
+	for _, s := range mcpStatuses {
+		if s.Config.Enabled {
+			mcpTotal++
+			if s.Ready {
+				mcpReady++
+			}
+		}
+	}
+	var mcpBadge string
+	if mcpTotal == 0 {
+		mcpBadge = lipgloss.NewStyle().Foreground(brandDim).Render("○ MCP")
+	} else if mcpReady == mcpTotal {
+		mcpBadge = lipgloss.NewStyle().Foreground(brandSuccess).Bold(true).
+			Render(fmt.Sprintf("● MCP (%d/%d servers)", mcpReady, mcpTotal))
+	} else {
+		mcpBadge = lipgloss.NewStyle().Foreground(brandAccent).
+			Render(fmt.Sprintf("◌ MCP (%d/%d ready)", mcpReady, mcpTotal))
+	}
+	sb.WriteString("  " + qdrantBadge + "  │  " + mcpBadge + "\n\n")
+
+	// Status bar
+	activeCount := 0
+	m.workers.ForEach(func(_ string, _ *worker.Task) { activeCount++ })
+
+	statusParts := []string{
+		lipgloss.NewStyle().Foreground(brandDim).Render("↑↓/jk navigate"),
+		lipgloss.NewStyle().Foreground(brandDim).Render("enter select"),
+		lipgloss.NewStyle().Foreground(brandDim).Render("n new project"),
+		lipgloss.NewStyle().Foreground(brandDim).Render("ctrl+t tasks"),
+		lipgloss.NewStyle().Foreground(brandPrimary).Render("ctrl+p MCP servers"),
+		lipgloss.NewStyle().Foreground(brandDim).Render("ctrl+c quit"),
+	}
+	if activeCount > 0 {
+		statusParts = append(statusParts,
+			lipgloss.NewStyle().Foreground(brandAccent).Bold(true).Render(
+				fmt.Sprintf("⚙ %d active task(s)", activeCount)))
+	}
+	sb.WriteString("  " + strings.Join(statusParts, "  │  "))
+
+	return lipgloss.NewStyle().Padding(1, 2).Render(sb.String())
+}
+
+// ── Tasks View ──────────────────────────────────────────────────────────
+
+func (m model) renderTasks() string {
+	w := m.width
+	if w <= 0 {
+		w = 80
+	}
+
+	var sb strings.Builder
+
+	title := taskTitleStyle.Render("⚙  Themis Task Manager")
+	sb.WriteString(title + "\n")
+	sb.WriteString(lipgloss.NewStyle().Foreground(brandDim).Render(strings.Repeat("─", min(w-8, 60))) + "\n\n")
+
+	count := 0
+	m.workers.ForEach(func(id string, t *worker.Task) {
+		// Progress bar
+		barWidth := 20
+		filled := int(t.Progress * float64(barWidth))
+		if filled > barWidth {
+			filled = barWidth
+		}
+		bar := taskBarDone.Render(strings.Repeat("█", filled)) +
+			taskBarPending.Render(strings.Repeat("░", barWidth-filled))
+
+		pct := fmt.Sprintf("%3d%%", int(t.Progress*100))
+		status := lipgloss.NewStyle().Foreground(brandSecondary).Render(t.Status)
+
+		sb.WriteString(fmt.Sprintf("  %s  %s  %s  %s\n", bar, pct, status, id))
+		count++
+	})
+
+	if count == 0 {
+		emptyStyle := lipgloss.NewStyle().Foreground(brandDim).Italic(true).PaddingLeft(2)
+		sb.WriteString(emptyStyle.Render("No active background tasks") + "\n")
+		sb.WriteString(emptyStyle.Render("Tasks appear here when agents run file indexing, embeddings, etc.") + "\n")
+	}
+
+	sb.WriteString("\n")
+	sb.WriteString(dashHint.Render("  [esc] back to dashboard  │  [ctrl+c] quit"))
+
+	return lipgloss.NewStyle().Padding(2, 3).Render(sb.String())
+}
+
+// ── Chat View (existing Themis UI) ──────────────────────────────────────
+
+func (m model) renderChat() string {
+	screenW, screenH := screenSize(m.width, m.height)
+	layoutW := max(1, screenW-1)
 
 	status := "Ready"
 	if m.loading {
@@ -545,25 +2128,47 @@ func (m model) View() string {
 			agentBadge = ui.AgentStyle(string(m.activeAgent)).Render(
 				llm.AgentEmoji(m.activeAgent)+" "+string(m.activeAgent)) + " "
 		}
-		status = m.spinner.View() + " " + agentBadge + "Thinking..."
+		if m.verboseMode {
+			status = m.spinner.View() + " " + agentBadge + "Thinking..."
+		} else {
+			// Quiet mode: show the cool spinner with a compact tag
+			status = m.nonVerboseSpinner.View() + " " + agentBadge +
+				lipgloss.NewStyle().Foreground(lipgloss.Color("99")).Render("working") +
+				"  " + lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render("[ctrl+v for verbose]")
+		}
 	} else if m.running {
 		status = m.spinner.View() + " Running..."
 	}
 
+	mainW, graphW := chatColumns(layoutW)
+	leftContentW := contentWidth(mainW, ui.BorderStyle)
+
 	bodyContent := lipgloss.NewStyle().
+		Width(leftContentW).
+		MaxWidth(leftContentW).
 		Height(m.viewport.Height).
 		MaxHeight(m.viewport.Height).
 		Render(m.viewport.View())
-	body := ui.BorderStyle.Render(ui.TitleStyle.Render("Themis") + "\n\n" + bodyContent)
+	leftPanel := ui.BorderStyle.Copy().Width(leftContentW).Render(
+		ui.TitleStyle.Render("Themis") + "\n\n" + bodyContent)
+
+	var topRow string
+	if graphW > 0 {
+		graphH := m.viewport.Height + 4
+		rightPanel := m.taskGraph.Render(max(1, graphW-2), graphH)
+		topRow = lipgloss.JoinHorizontal(lipgloss.Top, leftPanel, rightPanel)
+	} else {
+		topRow = leftPanel
+	}
 
 	var sugView string
 	if len(m.suggestions) > 0 {
 		lines := make([]string, len(m.suggestions))
 		for i, s := range m.suggestions {
 			if i == m.selectedSug {
-				lines[i] = ui.SelectedSuggestionStyle.Render("[*] " + s)
+				lines[i] = clipLine(ui.SelectedSuggestionStyle.Render("[*] "+s), layoutW)
 			} else {
-				lines[i] = ui.SuggestionStyle.Render("[ ] " + s)
+				lines[i] = clipLine(ui.SuggestionStyle.Render("[ ] "+s), layoutW)
 			}
 		}
 		sugView = lipgloss.JoinVertical(lipgloss.Left, lines...)
@@ -573,17 +2178,150 @@ func (m model) View() string {
 	if m.review != nil {
 		footer = m.reviewFooter()
 	} else {
-		footer = ui.BorderStyle.Render(m.input.View())
+		inputView := m.input.View()
+		if m.isRecording {
+			pulse := "●"
+			if time.Now().UnixMilli()%1000 < 500 {
+				pulse = "○"
+			}
+			recStr := lipgloss.NewStyle().Foreground(brandDanger).Bold(true).Render(pulse + " RECORDING AUDIO... [ |||||||||||||||||| ] (press ctrl+r to stop and transcribe)")
+			inputView = recStr + "\n" + inputView
+		}
+		if len(m.pendingImages) > 0 {
+			inputView += fmt.Sprintf("\n  📎 %d image(s) attached (ctrl+o to add more)", len(m.pendingImages))
+		}
+		footer = ui.BorderStyle.Copy().Width(contentWidth(layoutW, ui.BorderStyle)).Render(inputView)
 	}
 
-	helpBar := ui.StatusStyle.Render(status + "   " + m.help.View(ui.Keys))
+	tokenBar := clipLine(m.renderTokenBar(), layoutW)
+	helpText := status + "  │  " + m.help.View(ui.Keys) + "  │  esc: dashboard  ctrl+t: tasks  ctrl+p: MCP  ctrl+o: image"
+	helpBar := ui.StatusStyle.Render(clipLine(helpText, layoutW))
 
-	parts := []string{body}
+	parts := []string{topRow}
 	if sugView != "" {
 		parts = append(parts, sugView)
 	}
-	parts = append(parts, footer, helpBar)
-	return lipgloss.JoinVertical(lipgloss.Left, parts...)
+	parts = append(parts, footer, tokenBar, helpBar)
+	return fitBlock(lipgloss.JoinVertical(lipgloss.Left, parts...), layoutW, screenH)
+}
+
+func (m model) renderTokenBar() string {
+	inStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("39"))   // blue
+	outStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("205")) // pink
+	dimStyle := lipgloss.NewStyle().Foreground(brandDim)
+	sessStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
+
+	inStr := fmtTokens(m.curInputTokens)
+	outStr := fmtTokens(m.curOutputTokens)
+
+	streamSuffix := ""
+	if m.tokenStreaming {
+		streamSuffix = "…"
+	}
+
+	var parts []string
+	if m.curInputTokens > 0 || m.curOutputTokens > 0 {
+		parts = append(parts,
+			inStyle.Render("↑ "+inStr+" in"),
+			outStyle.Render("↓ "+outStr+streamSuffix+" out"),
+		)
+	}
+	if m.sessionIn > 0 {
+		parts = append(parts,
+			sessStyle.Render("session: "+fmtTokens(m.sessionIn+m.sessionOut)+" total"),
+		)
+	}
+
+	if len(parts) == 0 {
+		return dimStyle.Render("  tokens: —")
+	}
+	return dimStyle.Render("  ") + strings.Join(parts, dimStyle.Render("  │  "))
+}
+
+// mcpToolDescs builds a newline-delimited list of mcp__server__tool descriptions
+// for all currently connected MCP servers, to be injected into the agent system prompt.
+func (m model) mcpToolDescs() string {
+	if m.mcpManager == nil {
+		return ""
+	}
+	tools := m.mcpManager.AllTools()
+	if len(tools) == 0 {
+		return ""
+	}
+	// Keep descriptions compact — just name + one-line description, max 40 tools.
+	var sb strings.Builder
+	limit := len(tools)
+	if limit > 40 {
+		limit = 40
+	}
+	for _, t := range tools[:limit] {
+		desc := t.Description
+		if len(desc) > 80 {
+			desc = desc[:77] + "…"
+		}
+		sb.WriteString(fmt.Sprintf(`{"tool":"%s"} — %s`+"\n", t.Name, desc))
+	}
+	return sb.String()
+}
+
+// renderToolResult formats a tool result for display, applying diff coloring
+// or syntax highlighting when relevant.
+func renderToolResult(tool string, args map[string]interface{}, result string) string {
+	// Diff coloring: git_diff results or any result that looks like unified diff.
+	if tool == "git_diff" || syntax.IsDiff(result) {
+		colored := syntax.ColorDiff(result)
+		return ui.ObservationStyle.Render("📋 "+tool) + "\n" + colored
+	}
+
+	// Syntax highlighting for file reads.
+	if tool == "read_file" || tool == "create_file" || tool == "write_file" {
+		path := ""
+		if args != nil {
+			if p, ok := args["path"].(string); ok {
+				path = p
+			}
+		}
+		if path != "" && looksLikeCode(path) {
+			highlighted := syntax.Highlight(result, path)
+			return ui.ObservationStyle.Render("📋 "+path) + "\n" + highlighted
+		}
+	}
+
+	// MCP tool calls — show server name prominently.
+	if strings.HasPrefix(tool, "mcp__") {
+		parts := strings.SplitN(tool, "__", 3)
+		header := "📦 MCP"
+		if len(parts) == 3 {
+			header = fmt.Sprintf("📦 MCP[%s] %s", parts[1], parts[2])
+		}
+		return ui.ObservationStyle.Render("📋 "+header) + "\n" +
+			lipgloss.NewStyle().Foreground(lipgloss.Color("252")).Render(truncate(result, 800))
+	}
+
+	return ui.ObservationStyle.Render("📋 " + truncate(result, 500))
+}
+
+func looksLikeCode(path string) bool {
+	codeExts := []string{".go", ".ts", ".tsx", ".js", ".jsx", ".py", ".rs", ".java",
+		".c", ".cpp", ".h", ".cs", ".rb", ".sh", ".yaml", ".yml", ".json",
+		".toml", ".html", ".css", ".scss", ".md", ".sql", ".tf", ".kt", ".swift"}
+	lower := strings.ToLower(path)
+	for _, ext := range codeExts {
+		if strings.HasSuffix(lower, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+func fmtTokens(n int) string {
+	if n >= 1_000_000 {
+		return fmt.Sprintf("%.1fM", float64(n)/1_000_000)
+	}
+	if n >= 1000 {
+		return fmt.Sprintf("%d,%03d", n/1000, n%1000)
+	}
+	return fmt.Sprintf("%d", n)
 }
 
 func (m model) reviewFooter() string {
@@ -603,16 +2341,405 @@ func (m model) reviewFooter() string {
 		opts = append(opts, s)
 	}
 	hint := ui.ReviewHintStyle.Render("  ←→ navigate   enter confirm   y/n/a shortcut")
-	return ui.BorderStyle.Render(strings.Join(opts, " ") + "\n" + hint)
+	width := contentWidth(m.width-1, ui.BorderStyle)
+	return ui.BorderStyle.Copy().Width(width).Render(
+		clipLine(strings.Join(opts, " "), width) + "\n" + clipLine(hint, width))
 }
 
+func renderMarkdown(content string) string {
+	// Let glamour automatically detect width from TTY or default to 80.
+	// Dark style ensures code blocks are syntax highlighted nicely.
+	out, err := glamour.Render(content, "dark")
+	if err == nil {
+		return strings.TrimSpace(out)
+	}
+	// Fallback if Markdown parsing fails
+	return ui.AnswerStyle.Render(content)
+}
+
+// ── Settings view ───────────────────────────────────────────────────────
+
+func (m model) updateSettings(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	var cmd tea.Cmd
+	var cmds []tea.Cmd
+
+	if msg.String() == "esc" || msg.String() == "ctrl+s" {
+		m.viewMode = ViewDashboard
+		m.apiInput.Blur()
+		m.modelInput.Blur()
+		m.grokInput.Blur()
+		return m, nil
+	}
+	
+	switch msg.String() {
+	case "up", "shift+tab":
+		if m.settingsCursor > 0 {
+			m.settingsCursor--
+		}
+	case "down", "tab":
+		if m.settingsCursor < len(ui.ThemeOrder)+2 {
+			m.settingsCursor++
+		}
+	case "enter", " ":
+		if m.settingsCursor >= 3 {
+			themeIdx := m.settingsCursor - 3
+			if themeIdx < len(ui.ThemeOrder) {
+				name := ui.ThemeOrder[themeIdx]
+				m.themeName = name
+				applyTheme(ui.GetTheme(name))
+				if m.db != nil {
+					_ = m.db.SetSetting(context.Background(), "theme", name)
+				}
+			}
+		}
+	}
+
+	if m.settingsCursor == 0 {
+		m.apiInput.Focus()
+		m.modelInput.Blur()
+		m.apiInput, cmd = m.apiInput.Update(msg)
+		cmds = append(cmds, cmd)
+		if m.db != nil {
+			_ = m.db.SetSetting(context.Background(), "api_key", m.apiInput.Value())
+		}
+		llm.CurrentAPIKey = m.apiInput.Value()
+		m.client = llm.NewClient(m.apiInput.Value())
+	} else if m.settingsCursor == 1 {
+		m.modelInput.Focus()
+		m.apiInput.Blur()
+		m.modelInput, cmd = m.modelInput.Update(msg)
+		cmds = append(cmds, cmd)
+		if m.db != nil {
+			_ = m.db.SetSetting(context.Background(), "llm_model", m.modelInput.Value())
+		}
+		llm.CurrentModel = m.modelInput.Value()
+	} else if m.settingsCursor == 2 {
+		m.grokInput.Focus()
+		m.apiInput.Blur()
+		m.modelInput.Blur()
+		m.grokInput, cmd = m.grokInput.Update(msg)
+		cmds = append(cmds, cmd)
+		if m.db != nil {
+			_ = m.db.SetSetting(context.Background(), "grok_key", m.grokInput.Value())
+		}
+	} else {
+		m.apiInput.Blur()
+		m.modelInput.Blur()
+		m.grokInput.Blur()
+		// map "j" and "k" to navigate if not focused on text inputs
+		if msg.String() == "k" && m.settingsCursor > 0 {
+			m.settingsCursor--
+		} else if msg.String() == "j" && m.settingsCursor < len(ui.ThemeOrder)+2 {
+			m.settingsCursor++
+		}
+	}
+
+	return m, tea.Batch(cmds...)
+}
+
+func (m model) renderSettings() string {
+	w := m.width - 4
+	if w < 40 {
+		w = 40
+	}
+
+	t := ui.GetTheme(m.themeName)
+	if m.themeName == "" {
+		t = ui.GetTheme("default")
+	}
+	accent := lipgloss.NewStyle().Foreground(t.Primary).Bold(true)
+	sectionStyle := lipgloss.NewStyle().Foreground(t.Accent).Bold(true)
+	dimStyle := lipgloss.NewStyle().Foreground(t.Dim)
+	borderStyle := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(t.Secondary).
+		Padding(1, 2).
+		Width(w)
+
+	var sb strings.Builder
+
+	// ── Header ──────────────────────────────────────────────────────────
+	sb.WriteString(accent.Render("⚙  Settings") + "\n\n")
+
+	// ── API Configuration ────────────────────────────────────────────────
+	sb.WriteString(sectionStyle.Render("── API Configuration") + "\n\n")
+	
+	apiCursor := "  "
+	if m.settingsCursor == 0 {
+		apiCursor = lipgloss.NewStyle().Foreground(t.Primary).Bold(true).Render("▸ ")
+	}
+	sb.WriteString(fmt.Sprintf("%s%-10s %s\n", apiCursor, "API Key:", m.apiInput.View()))
+	
+	modCursor := "  "
+	if m.settingsCursor == 1 {
+		modCursor = lipgloss.NewStyle().Foreground(t.Primary).Bold(true).Render("▸ ")
+	}
+	sb.WriteString(fmt.Sprintf("%s%-10s %s\n", modCursor, "Model:", m.modelInput.View()))
+	
+	sb.WriteString(fmt.Sprintf("  %-10s %s\n\n", "Proxy:", dimStyle.Render("https://litellm-proxy-93ef.onrender.com/v1")))
+
+	// ── Grok / STT ───────────────────────────────────────────────────────
+	sb.WriteString(sectionStyle.Render("── Whisper STT") + "\n\n")
+	grokCursor := "  "
+	if m.settingsCursor == 2 {
+		grokCursor = lipgloss.NewStyle().Foreground(t.Primary).Bold(true).Render("▸ ")
+	}
+	sb.WriteString(fmt.Sprintf("%s%-10s %s\n\n", grokCursor, "Grok API:", m.grokInput.View()))
+
+	// ── Theme ────────────────────────────────────────────────────────────
+	sb.WriteString(sectionStyle.Render("── Theme") + "\n\n")
+	for i, name := range ui.ThemeOrder {
+		th := ui.Themes[name]
+		cursor := "  "
+		label := th.Name
+		dot := lipgloss.NewStyle().Foreground(th.Primary).Render("●")
+		isCurrent := name == m.themeName || (m.themeName == "" && name == "default")
+		if i+3 == m.settingsCursor {
+			cursor = lipgloss.NewStyle().Foreground(t.Primary).Bold(true).Render("▸ ")
+			label = lipgloss.NewStyle().Foreground(t.Primary).Bold(true).Render(label)
+		} else {
+			label = dimStyle.Render(label)
+		}
+		tag := ""
+		if isCurrent {
+			tag = lipgloss.NewStyle().Foreground(t.Success).Render("  ✓ active")
+		}
+		sb.WriteString(fmt.Sprintf("%s%s %s%s\n", cursor, dot, label, tag))
+	}
+	sb.WriteString("\n")
+	sb.WriteString(dimStyle.Render("  ↑↓ navigate · enter: apply theme") + "\n\n")
+
+	// ── Token Usage (current session) ─────────────────────────────────
+	sb.WriteString(sectionStyle.Render("── Session Tokens") + "\n\n")
+	if m.sessionIn == 0 && m.sessionOut == 0 {
+		sb.WriteString(dimStyle.Render("  No activity this session yet.") + "\n\n")
+	} else {
+		chartW := w - 8
+		if chartW > 60 {
+			chartW = 60
+		}
+		if chartW < 10 {
+			chartW = 10
+		}
+		// Bar chart: in vs out for current session.
+		bc := barchart.New(chartW, 8,
+			barchart.WithNoAutoBarWidth(),
+			barchart.WithBarWidth(chartW/2-2),
+			barchart.WithBarGap(2),
+			barchart.WithStyles(
+				lipgloss.NewStyle().Foreground(t.Dim),
+				lipgloss.NewStyle().Foreground(t.Dim),
+			),
+		)
+		bc.Push(barchart.BarData{
+			Label: "Input",
+			Values: []barchart.BarValue{{
+				Name:  "in",
+				Value: float64(m.sessionIn),
+				Style: lipgloss.NewStyle().Foreground(t.Secondary),
+			}},
+		})
+		bc.Push(barchart.BarData{
+			Label: "Output",
+			Values: []barchart.BarValue{{
+				Name:  "out",
+				Value: float64(m.sessionOut),
+				Style: lipgloss.NewStyle().Foreground(t.Primary),
+			}},
+		})
+		bc.Draw()
+		sb.WriteString("  " + strings.ReplaceAll(bc.View(), "\n", "\n  ") + "\n")
+		sb.WriteString(fmt.Sprintf("  %s  in: %s   out: %s\n\n",
+			dimStyle.Render("session"),
+			lipgloss.NewStyle().Foreground(t.Secondary).Render(fmtTokens(m.sessionIn)),
+			lipgloss.NewStyle().Foreground(t.Primary).Render(fmtTokens(m.sessionOut)),
+		))
+	}
+
+	// ── Historical usage sparklines ──────────────────────────────────────
+	if len(m.usageLogs) > 0 {
+		sb.WriteString(sectionStyle.Render("── Usage History (last 20 sessions)") + "\n\n")
+		sparkW := w - 8
+		if sparkW > 60 {
+			sparkW = 60
+		}
+		if sparkW < 8 {
+			sparkW = 8
+		}
+
+		spIn := sparkline.New(sparkW, 4,
+			sparkline.WithStyle(lipgloss.NewStyle().Foreground(t.Secondary)),
+		)
+		spOut := sparkline.New(sparkW, 4,
+			sparkline.WithStyle(lipgloss.NewStyle().Foreground(t.Primary)),
+		)
+		for _, e := range m.usageLogs {
+			spIn.Push(float64(e.InputTokens))
+			spOut.Push(float64(e.OutputTokens))
+		}
+		spIn.DrawBraille()
+		spOut.DrawBraille()
+		sb.WriteString("  " + lipgloss.NewStyle().Foreground(t.Secondary).Render("▸ Input tokens") + "\n")
+		sb.WriteString("  " + strings.ReplaceAll(spIn.View(), "\n", "\n  ") + "\n")
+		sb.WriteString("  " + lipgloss.NewStyle().Foreground(t.Primary).Render("▸ Output tokens") + "\n")
+		sb.WriteString("  " + strings.ReplaceAll(spOut.View(), "\n", "\n  ") + "\n\n")
+	}
+
+	// ── Lifetime Stats ───────────────────────────────────────────────────
+	sb.WriteString(sectionStyle.Render("── Lifetime Stats") + "\n\n")
+	if m.db == nil || (m.usageTotalIn == 0 && m.usageTotalOut == 0) {
+		sb.WriteString(dimStyle.Render("  No usage recorded yet.") + "\n\n")
+	} else {
+		sb.WriteString(fmt.Sprintf("  Sessions logged:  %s\n",
+			accent.Render(fmt.Sprintf("%d", len(m.usageLogs)))))
+		sb.WriteString(fmt.Sprintf("  Total input:      %s\n",
+			lipgloss.NewStyle().Foreground(t.Secondary).Bold(true).Render(fmtTokens(m.usageTotalIn))))
+		sb.WriteString(fmt.Sprintf("  Total output:     %s\n\n",
+			lipgloss.NewStyle().Foreground(t.Primary).Bold(true).Render(fmtTokens(m.usageTotalOut))))
+	}
+
+	sb.WriteString(dimStyle.Render("  esc: back to dashboard"))
+
+	return borderStyle.Render(sb.String())
+}
+
+// ── MCP view ────────────────────────────────────────────────────────────
+
+func (m model) updateMCPView(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	statuses := m.mcpManager.Statuses()
+	switch msg.String() {
+	case "esc", "ctrl+p":
+		m.viewMode = ViewDashboard
+	case "up", "k":
+		if m.mcpCursor > 0 {
+			m.mcpCursor--
+		}
+	case "down", "j":
+		if m.mcpCursor < len(statuses)-1 {
+			m.mcpCursor++
+		}
+	case "enter", " ":
+		if m.mcpCursor < len(statuses) {
+			s := statuses[m.mcpCursor]
+			ctx := context.Background()
+			go m.mcpManager.ToggleServer(ctx, s.Config.Name, !s.Config.Enabled) //nolint:errcheck
+		}
+	case "e":
+		// Open config file in $EDITOR or default editor.
+		editor := os.Getenv("EDITOR")
+		if editor == "" {
+			editor = "nano"
+		}
+		cfgPath := m.mcpManager.ConfigPath()
+		c := exec.Command(editor, cfgPath)
+		c.Stdin = os.Stdin
+		c.Stdout = os.Stdout
+		c.Stderr = os.Stderr
+		_ = c.Run()
+	}
+	return m, nil
+}
+
+// renderMCPView renders the MCP server dashboard.
+func (m model) renderMCPView() string {
+	statuses := m.mcpManager.Statuses()
+	w := m.width
+	if w <= 0 {
+		w = 80
+	}
+
+	var sb strings.Builder
+	sb.WriteString(dashTitle.Render("⚙  MCP Servers") + "\n")
+	sb.WriteString(dashSubtitle.Render("esc back  ↑↓ navigate  enter enable/disable  e edit config JSON") + "\n\n")
+
+	sep := lipgloss.NewStyle().Foreground(brandDim).Render(strings.Repeat("─", min(w-12, 60)))
+	sb.WriteString("  " + sep + "\n")
+
+	for i, s := range statuses {
+		var statusStr string
+		if s.Config.Enabled && s.Ready {
+			toolCount := fmt.Sprintf("%d tools", len(s.Tools))
+			statusStr = lipgloss.NewStyle().Foreground(brandSuccess).Bold(true).Render("● ready") +
+				lipgloss.NewStyle().Foreground(brandDim).Render("  "+toolCount)
+		} else if s.Config.Enabled {
+			statusStr = lipgloss.NewStyle().Foreground(brandAccent).Render("◌ connecting...")
+		} else {
+			statusStr = lipgloss.NewStyle().Foreground(brandDim).Render("○ disabled")
+		}
+
+		name := fmt.Sprintf("%-26s", s.Config.Name)
+		if i == m.mcpCursor {
+			sb.WriteString(dashItemSelected.Render("▶ "+name) + statusStr + "\n")
+		} else {
+			sb.WriteString(dashItemNormal.Render("  "+name) + statusStr + "\n")
+		}
+	}
+
+	sb.WriteString("\n  " + sep + "\n")
+	sb.WriteString("\n" + dashHint.Render("Config file: "+m.mcpManager.ConfigPath()))
+	sb.WriteString("\n" + dashHint.Render("Add a server: edit the JSON file directly with 'e', then restart Themis"))
+
+	return lipgloss.NewStyle().Padding(1, 2).Render(sb.String())
+}
+
+// ── Image picker ─────────────────────────────────────────────────────────
+
+// pickImageFile spawns an OS file-manager / dialog to pick an image.
+func pickImageFile() tea.Cmd {
+	return func() tea.Msg {
+		path := openImageDialog()
+		return imagePickedMsg{path: path}
+	}
+}
+
+// openImageDialog tries common GUI file pickers in order, falling back to a
+// simple terminal prompt if none are available.
+func openImageDialog() string {
+	if runtime.GOOS == "windows" {
+		// Use PowerShell Windows Forms file dialog.
+		script := `Add-Type -AssemblyName System.Windows.Forms; ` +
+			`$f = New-Object System.Windows.Forms.OpenFileDialog; ` +
+			`$f.Filter = 'Images|*.png;*.jpg;*.jpeg;*.gif;*.webp'; ` +
+			`if ($f.ShowDialog() -eq 'OK') { $f.FileName }`
+		out, err := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", script).Output()
+		if err == nil {
+			return strings.TrimSpace(string(out))
+		}
+		return ""
+	}
+	// Linux / macOS: zenity (GNOME), kdialog (KDE), yad, osascript (macOS)
+	pickers := [][]string{
+		{"zenity", "--file-selection", "--title=Select Image",
+			"--file-filter=Images | *.png *.jpg *.jpeg *.gif *.webp"},
+		{"kdialog", "--getopenfilename", ".", "*.png *.jpg *.jpeg *.gif *.webp"},
+		{"yad", "--file-selection", "--title=Select Image"},
+	}
+	if runtime.GOOS == "darwin" {
+		pickers = append([][]string{
+			{"osascript", "-e", `choose file with prompt "Select Image" of type {"public.image"}`},
+		}, pickers...)
+	}
+	for _, args := range pickers {
+		out, err := exec.Command(args[0], args[1:]...).Output()
+		if err == nil {
+			return strings.TrimSpace(string(out))
+		}
+	}
+	return ""
+}
+
+// ── Main ────────────────────────────────────────────────────────────────
+
 func main() {
+	m := initialModel()
 	p := tea.NewProgram(
-		initialModel(),
+		m,
 		tea.WithAltScreen(),
 		tea.WithMouseCellMotion(),
 	)
 	if _, err := p.Run(); err != nil {
 		fmt.Println("error:", err)
 	}
+	// Clean up Qdrant daemon on exit
+	m.qdrant.Stop()
 }

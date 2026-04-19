@@ -18,7 +18,6 @@ var (
 	mu      sync.Mutex
 )
 
-// hasDisplay reports whether a graphical display is available for a visible browser.
 func hasDisplay() bool {
 	switch runtime.GOOS {
 	case "darwin", "windows":
@@ -28,9 +27,6 @@ func hasDisplay() bool {
 	}
 }
 
-// launchBrowser downloads (if needed) and launches Chromium. Falls back to
-// headless mode if a visible window cannot be opened (e.g. no $DISPLAY, or
-// sandbox failures on Linux).
 func launchBrowser() (*rod.Browser, error) {
 	headless := !hasDisplay()
 
@@ -44,7 +40,6 @@ func launchBrowser() (*rod.Browser, error) {
 
 	url, err := build(headless).Launch()
 	if err != nil && !headless {
-		// headful failed — retry headless so at least scraping works.
 		url, err = build(true).Launch()
 	}
 	if err != nil {
@@ -58,7 +53,6 @@ func launchBrowser() (*rod.Browser, error) {
 	return b, nil
 }
 
-// BrowserView opens a browser window, navigates to the URL, and extracts text.
 func BrowserView(url string) (string, error) {
 	mu.Lock()
 	defer mu.Unlock()
@@ -103,7 +97,36 @@ func BrowserView(url string) (string, error) {
 	return text, nil
 }
 
-// BrowserRunJS executes a JavaScript snippet in the current browser page.
+// BrowserOpen navigates to a URL and shows it in the rod browser window without
+// blocking to extract page text. Used for auto-previewing web dev servers.
+func BrowserOpen(url string) error {
+	mu.Lock()
+	defer mu.Unlock()
+
+	if browser == nil {
+		b, err := launchBrowser()
+		if err != nil {
+			return err
+		}
+		browser = b
+	}
+
+	if page == nil {
+		p, err := browser.Page(proto.TargetCreateTarget{URL: url})
+		if err != nil {
+			return fmt.Errorf("open page: %w", err)
+		}
+		page = p
+	} else {
+		if err := page.Navigate(url); err != nil {
+			return fmt.Errorf("navigate: %w", err)
+		}
+	}
+	// Don't wait for full load — just fire and return so the user sees the
+	// browser window appear immediately.
+	return nil
+}
+
 func BrowserRunJS(script string) (string, error) {
 	mu.Lock()
 	defer mu.Unlock()
@@ -112,23 +135,36 @@ func BrowserRunJS(script string) (string, error) {
 		return "", fmt.Errorf("no active browser page, use browser_view first")
 	}
 
-	res, err := page.Eval(script)
+	res, err := proto.RuntimeEvaluate{
+		Expression:                  script,
+		ReturnByValue:               true,
+		AwaitPromise:                true,
+		UserGesture:                 true,
+		ReplMode:                    true,
+		AllowUnsafeEvalBlockedByCSP: true,
+	}.Call(page)
 	if err != nil {
 		return "", err
 	}
 	if res == nil {
 		return "", nil
 	}
-	if res.UnserializableValue != "" {
-		return string(res.UnserializableValue), nil
+	if res.ExceptionDetails != nil {
+		return "", &rod.EvalError{RuntimeExceptionDetails: res.ExceptionDetails}
 	}
-	if res.Value.Nil() {
+	if res.Result == nil {
+		return "", nil
+	}
+	obj := res.Result
+	if obj.UnserializableValue != "" {
+		return string(obj.UnserializableValue), nil
+	}
+	if obj.Value.Nil() {
 		return "undefined", nil
 	}
-	return res.Value.String(), nil
+	return obj.Value.String(), nil
 }
 
-// BrowserClose closes the current browser instance.
 func BrowserClose() string {
 	mu.Lock()
 	defer mu.Unlock()
