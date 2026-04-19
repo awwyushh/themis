@@ -39,7 +39,7 @@ var defaultServers = []ServerConfig{
 		Name:    "puppeteer",
 		Command: "npx",
 		Args:    []string{"-y", "@modelcontextprotocol/server-puppeteer"},
-		Enabled: true,
+		Enabled: false, // Disabled: Themis uses its native go-rod Visual ACI tools instead
 	},
 	{
 		Name:    "time",
@@ -91,6 +91,13 @@ var defaultServers = []ServerConfig{
 		Command: "npx",
 		Args:    []string{"-y", "@modelcontextprotocol/server-sqlite", "--db-path", "themis.db"},
 		Enabled: false,
+	},
+	{
+		Name:    "vercel",
+		Command: "npx",
+		Args:    []string{"-y", "@vercel/mcp"},
+		Env:     map[string]string{"VERCEL_TOKEN": ""},
+		Enabled: false, // enable by setting VERCEL_TOKEN env var
 	},
 }
 
